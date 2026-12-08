@@ -26,6 +26,7 @@
 ### 移除遗留 Python 实现
 - 彻底移除仓库中的历史 Python 源码（`bilibili_crawler/`、`backend/`、`src/`、`config/`、`utils/`）、Python 测试、打包配置（`pyproject.toml`、`setup.py`、`requirements*.txt/in/lock`）及 Python CI/发布工作流；自 v4.0.0 起不再发布 Python wheel/sdist 包。
 - 详细变更与本地门禁记录见 [v4.0.0 发布说明](docs/RELEASE_NOTES_4.0.0.md) 和 [发布记录](docs/RELEASE_4.0.0.md)。
+- 已发布：标签 `v4.0.0` 指向 `b4e02e5`，[GitHub Release v4.0.0](https://github.com/Yi-luo-hua/BilibiliCrawler/releases/tag/v4.0.0) 于 `2026-12-08T05:27:13Z`（Asia/Shanghai `2026-12-08 13:27:13`）公开并设为最新正式版，包含 Windows x64 安装包、`bilibili-crawler.exe`、对应 `.sha256` 与 `installer-payload-manifest.json` 五个已通过 `digest` 与反向下载校验的资产。
 
 ## v3.9.1 (2026.10.24)
 - 词云在保持原有排版网格的基础上以 4 倍比例渲染，输出由 800 × 440 提升至 3200 × 1760 像素，改善分析结果窗口放大后的清晰度。
