@@ -1931,3 +1931,117 @@ fn test_paths_writability_legacy_migration_and_dynamic_filter() {
     assert_eq!(filtered.len(), 1);
     assert_eq!(filtered[0].dynamic_id, "1");
 }
+
+#[test]
+fn test_source_checkout_accepts_rust_workspace_and_legacy_python() {
+    use bilibili_crawler_core::paths::is_source_checkout;
+
+    let tmp = TempDir::new().unwrap();
+
+    // Pure Rust workspace checkout (zero Python files)
+    let rust_repo = tmp.path().join("rust-repo");
+    fs::create_dir_all(rust_repo.join("crates/core")).unwrap();
+    fs::create_dir_all(rust_repo.join("desktop/src-tauri")).unwrap();
+    fs::write(rust_repo.join("Cargo.toml"), "[workspace]\n").unwrap();
+    fs::write(rust_repo.join("crates/core/Cargo.toml"), "[package]\n").unwrap();
+    fs::write(rust_repo.join("desktop/src-tauri/Cargo.toml"), "[package]\n").unwrap();
+    assert!(is_source_checkout(&rust_repo));
+
+    // Legacy Python checkout
+    let py_repo = tmp.path().join("py-repo");
+    fs::create_dir_all(py_repo.join("desktop/src-tauri")).unwrap();
+    fs::create_dir_all(py_repo.join("backend")).unwrap();
+    fs::write(py_repo.join("pyproject.toml"), "").unwrap();
+    fs::write(py_repo.join("desktop/src-tauri/Cargo.toml"), "").unwrap();
+    fs::write(py_repo.join("backend/agent.py"), "").unwrap();
+    assert!(is_source_checkout(&py_repo));
+
+    // Installed directory without checkout markers
+    let installed = tmp.path().join("installed");
+    fs::create_dir_all(&installed).unwrap();
+    assert!(!is_source_checkout(&installed));
+}
+
+#[test]
+fn test_run_store_rejects_nonexistent_artifact_traversal_and_sorts_runs_deterministically() {
+    let tmp = TempDir::new().unwrap();
+    let store = RunStore::new(Some(tmp.path().to_path_buf())).unwrap();
+    let run_id = new_run_id();
+    store.create_run(&run_id, TaskKind::Analyze, &json!({})).unwrap();
+
+    // Relative traversal pointing to a non-existent outside file must fail with INVALID_INPUT (not NOT_FOUND)
+    let bad_rel_manifest = json!({
+        "schema_version": 2,
+        "current_analysis": {
+            "artifacts": {
+                "analysis_json": "../../outside-nonexistent.json"
+            }
+        }
+    });
+    assert_eq!(
+        store
+            .artifacts(&run_id, Some(&bad_rel_manifest))
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
+
+    // Absolute path outside run_dir pointing to a non-existent file must also fail with INVALID_INPUT
+    let outside_abs = tmp
+        .path()
+        .join("outside-does-not-exist.json")
+        .to_string_lossy()
+        .to_string();
+    let bad_abs_manifest = json!({
+        "schema_version": 2,
+        "current_analysis": {
+            "artifacts": {
+                "analysis_json": outside_abs
+            }
+        }
+    });
+    assert_eq!(
+        store
+            .artifacts(&run_id, Some(&bad_abs_manifest))
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidInput
+    );
+
+    // Valid in-bounds relative path that is missing must still fail with NOT_FOUND
+    let missing_in_bounds = json!({
+        "schema_version": 2,
+        "current_analysis": {
+            "artifacts": {
+                "analysis_json": "analysis-attempts/task-20260101-000000-deadbeef/analysis.json"
+            }
+        }
+    });
+    assert_eq!(
+        store
+            .artifacts(&run_id, Some(&missing_in_bounds))
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+
+    // Deterministic newest-first ordering by precomputed (created_at, run_id)
+    let r_old = "20250101-000000-00000001";
+    let r_mid = "20260101-000000-00000002";
+    let r_new = "20260601-000000-00000003";
+    for (rid, ts) in [
+        (r_old, "2025-01-01 00:00:00.000000"),
+        (r_mid, "2026-01-01 00:00:00.000000"),
+        (r_new, "2026-06-01 00:00:00.000000"),
+    ] {
+        store.create_run(rid, TaskKind::Crawl, &json!({})).unwrap();
+        let mut ch = Map::new();
+        ch.insert("created_at".to_string(), json!(ts));
+        store.update_manifest(rid, ch).unwrap();
+    }
+    let ordered = store.list_runs(10);
+    let idx_new = ordered.iter().position(|r| r == r_new).unwrap();
+    let idx_mid = ordered.iter().position(|r| r == r_mid).unwrap();
+    let idx_old = ordered.iter().position(|r| r == r_old).unwrap();
+    assert!(idx_new < idx_mid && idx_mid < idx_old);
+}

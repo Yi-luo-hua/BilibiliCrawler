@@ -64,11 +64,18 @@ fn absolute_env(name: &str, default: PathBuf) -> PathBuf {
     }
 }
 
-/// Check whether `root` looks like a BilibiliCrawler source repository checkout.
+/// Check whether `root` looks like a BilibiliCrawler source repository checkout
+/// (either a unified Rust workspace checkout or a legacy Python checkout).
 pub fn is_source_checkout(root: &Path) -> bool {
-    root.join("pyproject.toml").is_file()
-        && root.join("desktop").join("src-tauri").join("Cargo.toml").is_file()
-        && root.join("backend").join("agent.py").is_file()
+    let has_desktop_cargo = root.join("desktop").join("src-tauri").join("Cargo.toml").is_file();
+    if !has_desktop_cargo {
+        return false;
+    }
+    let is_rust_workspace =
+        root.join("Cargo.toml").is_file() && root.join("crates").join("core").join("Cargo.toml").is_file();
+    let is_legacy_python =
+        root.join("pyproject.toml").is_file() && root.join("backend").join("agent.py").is_file();
+    is_rust_workspace || is_legacy_python
 }
 
 /// Walk upward from the current working directory (and executable) to locate a source checkout.

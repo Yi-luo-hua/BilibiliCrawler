@@ -893,6 +893,7 @@ impl RunStore {
     ) -> Result<BTreeMap<String, String>, ServiceError> {
         let root = self.run_dir(run_id, false)?;
         let canon_root = fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
+        let norm_root = normalize_lexical(&root).unwrap_or_else(|| root.clone());
         let mut resolved = BTreeMap::new();
         for &key in ANALYSIS_KEYS {
             let Some(raw) = artifacts.get(key) else {
@@ -902,7 +903,20 @@ impl RunStore {
                 Value::String(s) => s.as_str(),
                 _ => continue,
             };
-            let joined = root.join(raw_str);
+            let raw_path = strip_windows_verbatim_prefix(PathBuf::from(raw_str));
+            let joined = root.join(&raw_path);
+            let Some(norm_target) = normalize_lexical(&joined) else {
+                return Err(ServiceError::new(
+                    ErrorCode::InvalidInput,
+                    "analysis artifact 路径越界",
+                ));
+            };
+            if !norm_target.starts_with(&norm_root) || norm_target == norm_root {
+                return Err(ServiceError::new(
+                    ErrorCode::InvalidInput,
+                    "analysis artifact 路径越界",
+                ));
+            }
             if !joined.is_file() {
                 return Err(ServiceError::new(
                     ErrorCode::NotFound,
@@ -1332,7 +1346,7 @@ impl RunStore {
 
     /// List run IDs sorted newest-first by `(created_at, run_id)`.
     pub fn list_runs(&self, limit: usize) -> Vec<String> {
-        let mut entries: Vec<String> = match fs::read_dir(&self.root) {
+        let mut keyed: Vec<(NaiveDateTime, String)> = match fs::read_dir(&self.root) {
             Ok(rd) => rd
                 .flatten()
                 .filter_map(|entry| {
@@ -1342,7 +1356,8 @@ impl RunStore {
                     }
                     let name = entry.file_name().to_string_lossy().to_string();
                     if RUN_ID_RE.is_match(&name) {
-                        Some(name)
+                        let created = self.run_created_at(&name);
+                        Some((created, name))
                     } else {
                         None
                     }
@@ -1350,13 +1365,9 @@ impl RunStore {
                 .collect(),
             Err(_) => Vec::new(),
         };
-        entries.sort_by(|a, b| {
-            let ka = (self.run_created_at(a), a.as_str());
-            let kb = (self.run_created_at(b), b.as_str());
-            kb.cmp(&ka)
-        });
-        entries.truncate(limit);
-        entries
+        keyed.sort_by(|a, b| b.cmp(a));
+        keyed.truncate(limit);
+        keyed.into_iter().map(|(_, name)| name).collect()
     }
 
     /// Delete a run directory completely after dual path validation.
@@ -1395,6 +1406,28 @@ impl RunStore {
         }
         removed
     }
+}
+
+fn normalize_lexical(path: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut stack: Vec<Component<'_>> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                _ => return None,
+            },
+            other => stack.push(other),
+        }
+    }
+    let mut out = PathBuf::new();
+    for comp in stack {
+        out.push(comp.as_os_str());
+    }
+    Some(out)
 }
 
 fn append_unique_warning(target: &mut Value, warning: &str) {
