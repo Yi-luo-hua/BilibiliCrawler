@@ -62,7 +62,8 @@ CODE_REVIEW_FINDINGS.md
 desktop/*-smoke.png
 desktop/analysis-ui-*.png
 
-# ===== Tauri / frontend =====
+# ===== Tauri / frontend / Rust =====
+/target/
 desktop/node_modules/
 desktop/dist/
 desktop/.vite/

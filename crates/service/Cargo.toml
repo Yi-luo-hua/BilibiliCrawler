@@ -1,0 +1,19 @@
+[package]
+name = "bilibili_crawler_service"
+version = "3.9.1"
+edition = "2021"
+description = "Stateful AgentService orchestration, task lifecycle, cancellation, and RunStore schema v2 attempt isolation for BilibiliCrawler."
+
+[dependencies]
+bilibili_crawler_core = { path = "../core" }
+bilibili_crawler_analysis = { path = "../analysis" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+base64 = "0.22"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
