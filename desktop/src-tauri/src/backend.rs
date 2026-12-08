@@ -19,7 +19,7 @@ use std::time::Duration;
 use base64::Engine;
 use bilibili_crawler_analysis::{
     AnalysisParams, AnalysisResult, CancelToken as AnalysisCancelToken, ChartAssetRef,
-    CustomAnalysisModule, LlmConfig, ReportContext,
+    CustomAnalysisModule, LlmConfig, ReportContext, WordCloudTheme,
 };
 use bilibili_crawler_core::comment_crawler::{
     CancelToken as CrawlCancelToken, ProgressCallback as CrawlProgressCallback,
@@ -27,6 +27,7 @@ use bilibili_crawler_core::comment_crawler::{
 use bilibili_crawler_core::paths::{
     agent_runs_root, analysis_assets_root, migrate_legacy_output, ASSETS_DIR_NAME, RUNS_DIR_NAME,
 };
+use bilibili_crawler_core::run_store::{atomic_write_bytes, new_run_id, ASSETS_DIR};
 use bilibili_crawler_core::{
     register_secret, render_qrcode_data_url, scrub, BilibiliApi, CallerPolicy, Comment,
     CommentStats, CrawlError, CsvExporter, Dynamic, DynamicCrawler, EventKind, LlmCredentials,
@@ -309,8 +310,12 @@ impl ActiveTask {
 
 #[derive(Clone)]
 struct StoredAnalysis {
+    generation: u64,
     result: Arc<AnalysisResult>,
     report_context: ReportContext,
+    run_id: Option<String>,
+    word_cloud_asset_path: Option<PathBuf>,
+    attempt_word_cloud_asset_path: Option<PathBuf>,
 }
 
 struct BackendMutableState {
@@ -345,9 +350,12 @@ struct DesktopBackendInner {
     analysis_backend: Arc<dyn AnalysisBackend>,
     qr_backend: Arc<dyn QrLoginBackend>,
     qr_poll_interval: Duration,
+    assets_root: PathBuf,
+    ui_config_path: Option<PathBuf>,
     ready_emitted: AtomicBool,
     logged_in: AtomicBool,
     next_task_seq: AtomicU64,
+    next_analysis_gen: AtomicU64,
     state: Mutex<BackendMutableState>,
 }
 
@@ -409,6 +417,8 @@ pub struct DesktopBackendBuilder {
     analysis_backend: Option<Arc<dyn AnalysisBackend>>,
     qr_backend: Option<Arc<dyn QrLoginBackend>>,
     qr_poll_interval: Duration,
+    assets_root: Option<PathBuf>,
+    ui_config_path: Option<PathBuf>,
     emit_ready_on_first_request: bool,
 }
 
@@ -424,6 +434,8 @@ impl DesktopBackendBuilder {
             analysis_backend: None,
             qr_backend: None,
             qr_poll_interval: DEFAULT_QR_POLL_INTERVAL,
+            assets_root: None,
+            ui_config_path: None,
             emit_ready_on_first_request: true,
         }
     }
@@ -468,9 +480,20 @@ impl DesktopBackendBuilder {
         self
     }
 
+    pub fn assets_root(mut self, path: PathBuf) -> Self {
+        self.assets_root = Some(path);
+        self
+    }
+
+    pub fn ui_config_path(mut self, path: PathBuf) -> Self {
+        self.ui_config_path = Some(path);
+        self
+    }
+
     pub fn build(self) -> Result<DesktopBackend, ServiceError> {
         let api = self.api.unwrap_or_default();
         let bridge = Arc::new(EventBridge::new(Arc::clone(&self.sink)));
+        let custom_store = self.store.is_some();
 
         let crawler_backend = self
             .crawler_backend
@@ -499,6 +522,21 @@ impl DesktopBackendBuilder {
         }
         let agent_service = service_builder.build()?;
 
+        let assets_root = self.assets_root.unwrap_or_else(|| {
+            if custom_store {
+                agent_service.store().root().join(ASSETS_DIR_NAME)
+            } else {
+                analysis_assets_root()
+            }
+        });
+        let ui_config_path = self.ui_config_path.or_else(|| {
+            if custom_store {
+                None
+            } else {
+                default_ui_config_path()
+            }
+        });
+
         let inner = Arc::new(DesktopBackendInner {
             sink: self.sink,
             bridge,
@@ -509,9 +547,12 @@ impl DesktopBackendBuilder {
             analysis_backend,
             qr_backend,
             qr_poll_interval: self.qr_poll_interval,
+            assets_root,
+            ui_config_path,
             ready_emitted: AtomicBool::new(!self.emit_ready_on_first_request),
             logged_in: AtomicBool::new(false),
             next_task_seq: AtomicU64::new(1),
+            next_analysis_gen: AtomicU64::new(1),
             state: Mutex::new(BackendMutableState::new()),
         });
 
@@ -534,6 +575,7 @@ impl DesktopBackendBuilder {
 ///
 /// Requests enqueued via [`DesktopBackend::dispatch`] are processed in strict FIFO order on the
 /// background Tokio runtime without ever blocking the Tauri IPC thread.
+#[derive(Clone)]
 pub struct DesktopBackend {
     inner: Arc<DesktopBackendInner>,
     tx: mpsc::UnboundedSender<Value>,
@@ -621,6 +663,21 @@ impl DesktopBackend {
     /// Seed logged-in state (for tests exercising authenticated following feed without QR poll).
     pub fn set_logged_in(&self, logged_in: bool) {
         self.inner.logged_in.store(logged_in, Ordering::SeqCst);
+    }
+
+    /// Re-render the latest analysis result's word cloud in-place without invoking the LLM.
+    ///
+    /// Updates both in-memory `last_analysis.word_cloud_image` / `word_cloud_image_path`
+    /// (preserving `meta.generated_at`) and on-disk PNG export assets atomically, then returns
+    /// the refreshed display JSON matching `analysis.latest`.
+    pub async fn rerender_word_cloud(
+        &self,
+        word_cloud_theme: Option<String>,
+        ui_theme: Option<String>,
+    ) -> Result<Value, String> {
+        self.inner
+            .rerender_word_cloud(word_cloud_theme, ui_theme)
+            .await
     }
 }
 
@@ -1564,13 +1621,17 @@ impl DesktopBackendInner {
         let batch_size = param_usize(&params, "batch_size");
         let chart_keys = param_string_list(&params, "chart_keys");
         let custom_modules = param_custom_modules(&params, "custom_modules");
+        let wc_theme = self.resolve_word_cloud_theme(
+            param_string(&params, "word_cloud_theme").as_deref(),
+            param_string(&params, "ui_theme").as_deref(),
+        );
 
         let mut req = AnalyzeRequest::new(run_id.to_string())
             .with_sample_size(sample_size)
             .with_strategy(strategy)
             .with_credentials(credentials)
-            // Frontend renders the word cloud directly from `word_counts` via SVG.
-            .with_generate_word_cloud_image(false);
+            .with_generate_word_cloud_image(true)
+            .with_word_cloud_theme(wc_theme.as_str());
         if let Some(bs) = batch_size {
             req = req.with_batch_size(bs);
         }
@@ -1691,17 +1752,48 @@ impl DesktopBackendInner {
             return;
         };
 
+        let attempt_wc_path = snapshot.artifacts.get("word_cloud_image").map(PathBuf::from);
+        let root_wc_path = self
+            .agent_service
+            .store()
+            .run_dir(run_id, false)
+            .ok()
+            .map(|dir| {
+                let name = word_cloud_filename_from_data_url(result_arc.word_cloud_image.as_deref());
+                dir.join(ASSETS_DIR).join(name)
+            })
+            .filter(|path| path.is_file());
+        let effective_wc_path = root_wc_path.or_else(|| {
+            attempt_wc_path
+                .as_ref()
+                .filter(|path| path.is_file())
+                .cloned()
+        });
+
+        let result_arc = if let Some(ref wc_path) = effective_wc_path {
+            let mut updated = (*result_arc).clone();
+            updated.word_cloud_image_path = Some(wc_path.to_string_lossy().to_string());
+            Arc::new(updated)
+        } else {
+            result_arc
+        };
+
         // Snapshot analyzed run's provenance so later crawls cannot overwrite report metadata.
         let report_context = self.agent_service.report_context(run_id, comments);
         let display_result = result_arc.to_display_json();
         let analyzed_count = result_arc.meta.analyzed_records;
         let overview = result_arc.overview.clone();
+        let generation = self.next_analysis_gen.fetch_add(1, Ordering::SeqCst);
 
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.last_analysis = Some(StoredAnalysis {
+                generation,
                 result: result_arc,
                 report_context,
+                run_id: Some(run_id.to_string()),
+                word_cloud_asset_path: effective_wc_path,
+                attempt_word_cloud_asset_path: attempt_wc_path,
             });
         }
 
@@ -1747,6 +1839,10 @@ impl DesktopBackendInner {
             register_secret(&llm_config.api_key);
         }
 
+        let wc_theme = self.resolve_word_cloud_theme(
+            param_string(&params, "word_cloud_theme").as_deref(),
+            param_string(&params, "ui_theme").as_deref(),
+        );
         let analysis_params = AnalysisParams {
             source: param_string(&params, "source"),
             strategy: param_string(&params, "strategy"),
@@ -1755,7 +1851,8 @@ impl DesktopBackendInner {
             chart_keys: param_string_list(&params, "chart_keys"),
             custom_modules: param_custom_modules(&params, "custom_modules"),
             llm_config,
-            generate_word_cloud_image: Some(false),
+            generate_word_cloud_image: Some(true),
+            word_cloud_theme: Some(wc_theme.as_str().to_string()),
             enforce_custom_module_limits: false,
             ..AnalysisParams::default()
         };
@@ -1788,22 +1885,57 @@ impl DesktopBackendInner {
             .await;
 
         match outcome {
-            Ok(result) => {
+            Ok(mut result) => {
                 // Cancel-after-return race guard: if stop arrived right as analyze returned,
                 // settle as cancelled and NEVER emit finished or overwrite last_analysis.
                 if cancel.is_cancelled() {
                     self.emit_analysis_cancelled("分析已被取消");
                     return;
                 }
+
+                let persisted_wc_path = if let Some(data_url) = result.word_cloud_image.clone() {
+                    let asset_dir = self.assets_root.join(format!(
+                        "{}-{}",
+                        new_run_id(),
+                        sanitize_source_tag(&result.meta.source)
+                    ));
+                    match self
+                        .runtime
+                        .spawn_blocking(move || persist_word_cloud_data_url(&asset_dir, &data_url))
+                        .await
+                    {
+                        Ok(Ok(path)) => path,
+                        Ok(Err(err)) => {
+                            log::warn!("failed to cache direct word cloud asset: {err}");
+                            None
+                        }
+                        Err(err) => {
+                            log::warn!("word cloud asset cache task failed: {err}");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(ref wc_path) = persisted_wc_path {
+                    result.word_cloud_image_path = Some(wc_path.to_string_lossy().to_string());
+                }
+
                 let result_arc = Arc::new(result);
                 let display_result = result_arc.to_display_json();
                 let analyzed_count = result_arc.meta.analyzed_records;
                 let overview = result_arc.overview.clone();
+                let generation = self.next_analysis_gen.fetch_add(1, Ordering::SeqCst);
                 {
                     let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     st.last_analysis = Some(StoredAnalysis {
+                        generation,
                         result: result_arc,
                         report_context: ReportContext::default(),
+                        run_id: None,
+                        word_cloud_asset_path: persisted_wc_path,
+                        attempt_word_cloud_asset_path: None,
                     });
                 }
                 emit_event(
@@ -1866,6 +1998,187 @@ impl DesktopBackendInner {
                 "message": "分析任务已取消",
             }),
         );
+    }
+
+    // ------------------------------------------------------------------------
+    //  rerender_word_cloud
+    // ------------------------------------------------------------------------
+
+    fn read_disk_ui_themes(&self) -> (Option<String>, Option<String>) {
+        let Some(ref path) = self.ui_config_path else {
+            return (None, None);
+        };
+        let Ok(raw) = fs::read_to_string(path) else {
+            return (None, None);
+        };
+        let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) else {
+            return (None, None);
+        };
+        let wc = map
+            .get("word_cloud_theme")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        let ui = map
+            .get("theme")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from);
+        (wc, ui)
+    }
+
+    fn resolve_word_cloud_theme(
+        &self,
+        word_cloud_theme: Option<&str>,
+        ui_theme: Option<&str>,
+    ) -> WordCloudTheme {
+        let param_wc = word_cloud_theme.map(str::trim).filter(|s| !s.is_empty());
+        let param_ui = ui_theme.map(str::trim).filter(|s| !s.is_empty());
+        let (disk_wc, disk_ui) = if param_wc.is_none() || param_ui.is_none() {
+            self.read_disk_ui_themes()
+        } else {
+            (None, None)
+        };
+        let effective_wc = param_wc.or(disk_wc.as_deref());
+        let effective_ui = param_ui.or(disk_ui.as_deref()).or(Some("light"));
+        WordCloudTheme::resolve(effective_wc, effective_ui)
+    }
+
+    async fn rerender_word_cloud(
+        &self,
+        word_cloud_theme: Option<String>,
+        ui_theme: Option<String>,
+    ) -> Result<Value, String> {
+        let stored = {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.last_analysis.clone()
+        }
+        .ok_or_else(|| "暂无分析结果".to_string())?;
+
+        let word_cloud_enabled = stored
+            .result
+            .meta
+            .chart_keys
+            .iter()
+            .any(|key| key == "word_cloud");
+        if !word_cloud_enabled || stored.result.word_counts.is_empty() {
+            return Ok(stored.result.to_display_json());
+        }
+
+        let theme = self.resolve_word_cloud_theme(
+            word_cloud_theme.as_deref(),
+            ui_theme.as_deref(),
+        );
+        let word_counts = stored.result.word_counts.clone();
+
+        #[cfg(windows)]
+        let (image_bytes, data_url, filename) = {
+            let bytes = self
+                .runtime
+                .spawn_blocking(move || {
+                    bilibili_crawler_analysis::wordcloud_gdi::render_word_cloud_png_bytes(
+                        &word_counts,
+                        theme,
+                    )
+                })
+                .await
+                .map_err(|err| format!("重绘词云任务异常中止: {err}"))??;
+            if bytes.is_empty() {
+                return Ok(stored.result.to_display_json());
+            }
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let url = format!("data:image/png;base64,{encoded}");
+            (bytes, url, "word_cloud.png")
+        };
+
+        #[cfg(not(windows))]
+        let (image_bytes, data_url, filename) = {
+            let _ = theme;
+            let svg = bilibili_crawler_analysis::render_word_cloud_svg(&word_counts);
+            if svg.is_empty() {
+                return Ok(stored.result.to_display_json());
+            }
+            let bytes = svg.into_bytes();
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let url = format!("data:image/svg+xml;base64,{encoded}");
+            (bytes, url, "word_cloud.svg")
+        };
+
+        let primary_path = if let Some(prev) = stored.word_cloud_asset_path.clone() {
+            prev.with_file_name(filename)
+        } else if let Some(ref rid) = stored.run_id {
+            self.agent_service
+                .store()
+                .run_dir(rid, false)
+                .map(|dir| dir.join(ASSETS_DIR).join(filename))
+                .unwrap_or_else(|_| {
+                    self.assets_root
+                        .join(format!(
+                            "{}-{}",
+                            new_run_id(),
+                            sanitize_source_tag(&stored.result.meta.source)
+                        ))
+                        .join(filename)
+                })
+        } else {
+            self.assets_root
+                .join(format!(
+                    "{}-{}",
+                    new_run_id(),
+                    sanitize_source_tag(&stored.result.meta.source)
+                ))
+                .join(filename)
+        };
+
+        let secondary_attempt_path = stored
+            .attempt_word_cloud_asset_path
+            .as_ref()
+            .map(|path| path.with_file_name(filename))
+            .filter(|path| path != &primary_path);
+
+        let write_primary = primary_path.clone();
+        let write_secondary = secondary_attempt_path.clone();
+        self.runtime
+            .spawn_blocking(move || -> Result<(), String> {
+                if let Some(parent) = write_primary.parent() {
+                    fs::create_dir_all(parent)
+                        .map_err(|err| format!("创建词云目录失败: {err}"))?;
+                }
+                atomic_write_bytes(&write_primary, &image_bytes)
+                    .map_err(|err| format!("写入词云图片失败: {err}"))?;
+                if let Some(attempt_path) = write_secondary {
+                    if attempt_path.parent().is_some_and(Path::is_dir) {
+                        atomic_write_bytes(&attempt_path, &image_bytes)
+                            .map_err(|err| format!("更新历史词云图片失败: {err}"))?;
+                    }
+                }
+                Ok(())
+            })
+            .await
+            .map_err(|err| format!("保存词云图片任务异常中止: {err}"))??;
+
+        let mut updated = (*stored.result).clone();
+        updated.word_cloud_image = Some(data_url);
+        updated.word_cloud_image_path = Some(primary_path.to_string_lossy().to_string());
+        let display_json = updated.to_display_json();
+        let updated_arc = Arc::new(updated);
+
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut current) = st.last_analysis {
+                if current.generation == stored.generation {
+                    current.result = updated_arc;
+                    current.word_cloud_asset_path = Some(primary_path);
+                    if let Some(attempt_path) = secondary_attempt_path {
+                        current.attempt_word_cloud_asset_path = Some(attempt_path);
+                    }
+                }
+            }
+        }
+
+        Ok(display_json)
     }
 
     // ------------------------------------------------------------------------
@@ -1937,7 +2250,19 @@ impl DesktopBackendInner {
                     fs::write(&target_path, scrub(&payload))
                         .map_err(|err| format!("写入 JSON 报告失败: {err}"))?;
                 } else {
-                    let assets = parse_chart_assets(raw_assets.as_ref());
+                    let mut assets = parse_chart_assets(raw_assets.as_ref());
+                    if !assets.iter().any(|a| a.key == "word_cloud")
+                        && stored
+                            .result
+                            .meta
+                            .chart_keys
+                            .iter()
+                            .any(|key| key == "word_cloud")
+                    {
+                        if let Some(wc_asset) = build_stored_word_cloud_asset(&stored.result) {
+                            assets.push(wc_asset);
+                        }
+                    }
                     let stem = target_path
                         .file_stem()
                         .and_then(|s| s.to_str())
@@ -2285,4 +2610,124 @@ fn parse_chart_assets(value: Option<&Value>) -> Vec<PreparedChartAsset> {
     }
 
     assets
+}
+
+fn default_ui_config_path() -> Option<PathBuf> {
+    if cfg!(debug_assertions) {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        if let Some(repo_root) = manifest_dir.parent().and_then(|desktop| desktop.parent()) {
+            return Some(
+                repo_root
+                    .join(".install-test")
+                    .join("user-data")
+                    .join("config")
+                    .join("ui.json"),
+            );
+        }
+    }
+    let exe = std::env::current_exe().ok()?;
+    let install_dir = exe.parent()?;
+    Some(install_dir.join("user-data").join("config").join("ui.json"))
+}
+
+fn word_cloud_filename_from_data_url(data_url: Option<&str>) -> &'static str {
+    if data_url.is_some_and(|url| url.starts_with("data:image/svg+xml")) {
+        "word_cloud.svg"
+    } else {
+        "word_cloud.png"
+    }
+}
+
+fn sanitize_source_tag(source: &str) -> String {
+    let cleaned = sanitize_asset_filename(source.trim());
+    if cleaned.is_empty() {
+        "analysis".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn decode_word_cloud_data_url(data_url: &str) -> Option<(&'static str, Vec<u8>)> {
+    if let Some(b64) = data_url.strip_prefix("data:image/png;base64,") {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .ok()?;
+        Some(("word_cloud.png", bytes))
+    } else if let Some(b64) = data_url.strip_prefix("data:image/svg+xml;base64,") {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64.trim())
+            .ok()?;
+        Some(("word_cloud.svg", bytes))
+    } else {
+        None
+    }
+}
+
+fn persist_word_cloud_data_url(dir: &Path, data_url: &str) -> Result<Option<PathBuf>, String> {
+    let Some((filename, bytes)) = decode_word_cloud_data_url(data_url) else {
+        return Ok(None);
+    };
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    fs::create_dir_all(dir).map_err(|err| format!("创建词云目录失败: {err}"))?;
+    let dest = dir.join(filename);
+    atomic_write_bytes(&dest, &bytes).map_err(|err| format!("写入词云图片失败: {err}"))?;
+    Ok(Some(dest))
+}
+
+fn build_stored_word_cloud_asset(result: &AnalysisResult) -> Option<PreparedChartAsset> {
+    if let Some(ref data_url) = result.word_cloud_image {
+        if let Some((stored_name, bytes)) = decode_word_cloud_data_url(data_url) {
+            if stored_name.ends_with(".svg") {
+                if let Ok(svg_text) = String::from_utf8(bytes) {
+                    if svg_text.trim_start().starts_with("<svg") {
+                        return Some(PreparedChartAsset {
+                            key: "word_cloud".to_string(),
+                            title: "词云图".to_string(),
+                            filename: "word-cloud.svg".to_string(),
+                            payload: ChartAssetPayload::Svg(svg_text),
+                        });
+                    }
+                }
+            } else if !bytes.is_empty() {
+                return Some(PreparedChartAsset {
+                    key: "word_cloud".to_string(),
+                    title: "词云图".to_string(),
+                    filename: "word-cloud.png".to_string(),
+                    payload: ChartAssetPayload::Bytes(bytes),
+                });
+            }
+        }
+    }
+
+    if let Some(ref path_str) = result.word_cloud_image_path {
+        let path = Path::new(path_str);
+        if path.is_file() {
+            let lower = path_str.to_ascii_lowercase();
+            if lower.ends_with(".png") {
+                if let Ok(bytes) = fs::read(path) {
+                    return Some(PreparedChartAsset {
+                        key: "word_cloud".to_string(),
+                        title: "词云图".to_string(),
+                        filename: "word-cloud.png".to_string(),
+                        payload: ChartAssetPayload::Bytes(bytes),
+                    });
+                }
+            } else if lower.ends_with(".svg") {
+                if let Ok(svg_text) = fs::read_to_string(path) {
+                    if svg_text.trim_start().starts_with("<svg") {
+                        return Some(PreparedChartAsset {
+                            key: "word_cloud".to_string(),
+                            title: "词云图".to_string(),
+                            filename: "word-cloud.svg".to_string(),
+                            payload: ChartAssetPayload::Svg(svg_text),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    None
 }

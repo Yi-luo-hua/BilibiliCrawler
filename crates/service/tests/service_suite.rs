@@ -601,25 +601,30 @@ async fn e2e_mock_server_crawl_and_analyze_happy_path_with_svg_wordcloud_and_pro
     assert_eq!(outcome.stats.ip_locations, 2);
     let analysis = outcome.analysis.as_ref().expect("analysis result present");
     assert_eq!(analysis.meta.strategy, "all", "strategy=full must normalize to all");
+    #[cfg(windows)]
+    let (expected_prefix, expected_wc_file) = ("data:image/png;base64,", "word_cloud.png");
+    #[cfg(not(windows))]
+    let (expected_prefix, expected_wc_file) = ("data:image/svg+xml;base64,", "word_cloud.svg");
+
     assert!(
         analysis
             .word_cloud_image
             .as_deref()
-            .is_some_and(|u| u.starts_with("data:image/svg+xml;base64,")),
-        "desktop default chart_keys must generate SVG word cloud"
+            .is_some_and(|u| u.starts_with(expected_prefix)),
+        "desktop default chart_keys must generate word cloud ({expected_prefix})"
     );
     assert!(
         service.take_outcome(&started.task_id).is_none(),
         "second take_outcome must return None"
     );
 
-    // Verify on-disk run directory layout (Schema v2 + SVG word cloud + report provenance + CSV formula sanitization + zero secret leaks).
+    // Verify on-disk run directory layout (Schema v2 + word cloud + report provenance + CSV formula sanitization + zero secret leaks).
     let run_dir = store.run_dir(&finished.run_id, false).unwrap();
     assert!(run_dir.join("comments.json").is_file());
     assert!(run_dir.join("comments.csv").is_file());
     assert!(run_dir.join("analysis.json").is_file());
     assert!(run_dir.join("report.md").is_file());
-    assert!(run_dir.join("assets").join("word_cloud.svg").is_file());
+    assert!(run_dir.join("assets").join(expected_wc_file).is_file());
 
     let csv_text = std::fs::read_to_string(run_dir.join("comments.csv")).unwrap();
     assert!(csv_text.starts_with('\u{FEFF}'), "CSV must include UTF-8 BOM");
@@ -633,7 +638,7 @@ async fn e2e_mock_server_crawl_and_analyze_happy_path_with_svg_wordcloud_and_pro
     assert!(report_md.contains(&format!("- Run ID：{}", finished.run_id)));
     assert!(report_md.contains("- 数据来源：BV1xx411c7mD（端到端真实集成测试视频）"));
     assert!(report_md.contains("- UP 主：集成测试UP主"));
-    assert!(report_md.contains("![词云图](assets/word_cloud.svg)"));
+    assert!(report_md.contains(&format!("![词云图](assets/{expected_wc_file})")));
     assert!(report_md.contains("「讲解非常清晰，支持UP主！」—— 观众乙，点赞 15"));
 
     let manifest = store.read_manifest(&finished.run_id).unwrap();

@@ -247,11 +247,14 @@ pub struct AnalysisParams {
     /// Heartbeat progress refresh interval in milliseconds (defaults to 1000).
     #[serde(default)]
     pub progress_interval_ms: Option<u64>,
-    /// Whether to generate a headless SVG word cloud data URL when `word_cloud`
-    /// is enabled (defaults to `true`). Desktop callers that render client-side
-    /// may set this to `false` to skip SVG generation.
+    /// Whether to generate a word cloud image data URL (Windows GDI PNG on Windows,
+    /// deterministic SVG fallback on non-Windows) when `word_cloud` is enabled
+    /// (defaults to `true`).
     #[serde(default)]
     pub generate_word_cloud_image: Option<bool>,
+    /// Word cloud visual preset (`"light"`, `"dark"`, or `"auto"`). Defaults to `None` (`Light`).
+    #[serde(default)]
+    pub word_cloud_theme: Option<String>,
     /// When true, enforce desktop UI limits (`title <= 24`, `prompt <= 500`,
     /// `max 3 active`). Defaults to `false` to match the shared Python processor.
     #[serde(default)]

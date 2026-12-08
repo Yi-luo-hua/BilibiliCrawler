@@ -6,6 +6,7 @@
 //! - [`prompt`]: Prompt construction, custom module normalization/fencing, JSON extraction, and batch merging
 //! - [`aggregation`]: Domestic/overseas region normalization, stratified sampling, and local chart layers
 //! - [`word_segment`]: Chinese word segmentation (`jieba-rs` default feature + exact regex fallback)
+//! - [`wordcloud_gdi`]: Native Windows GDI + integral-image high-DPI PNG word cloud renderer
 //! - [`wordcloud_svg`]: Fast deterministic pure-Rust SVG word cloud using CARTO Prism palette
 //! - [`report`]: Markdown opinion analysis report builder with chart links and quote attribution
 //! - [`provider_errors`]: Safe HTTP & transport error classification without leaking remote text
@@ -21,6 +22,7 @@ pub mod recovery;
 pub mod report;
 pub mod types;
 pub mod word_segment;
+pub mod wordcloud_gdi;
 pub mod wordcloud_svg;
 
 pub use aggregation::{
@@ -59,6 +61,9 @@ pub use word_segment::{
     build_word_counts, build_word_counts_by_regex, build_word_counts_from_texts, clean_word_token,
     stopwords,
 };
+pub use wordcloud_gdi::WordCloudTheme;
+#[cfg(windows)]
+pub use wordcloud_gdi::{render_word_cloud_png_bytes, render_word_cloud_png_data_url};
 pub use wordcloud_svg::{
     render_word_cloud_data_url, render_word_cloud_svg, render_word_cloud_svg_with_options,
     WordCloudOptions, CARTO_PRISM_PALETTE, WORD_CLOUD_HEIGHT, WORD_CLOUD_LIMIT, WORD_CLOUD_WIDTH,

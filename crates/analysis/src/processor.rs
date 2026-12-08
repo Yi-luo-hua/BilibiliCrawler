@@ -524,13 +524,17 @@ impl LlmAnalysisProcessor {
             meta,
         };
 
-        let generate_svg = params.generate_word_cloud_image.unwrap_or(true);
-        if chart_enabled(&chart_keys, "word_cloud") && generate_svg {
+        let generate_wc = params.generate_word_cloud_image.unwrap_or(true);
+        if chart_enabled(&chart_keys, "word_cloud") && generate_wc {
             emitter.emit("正在生成词云图", 88);
             check_cancelled(&cancel_token)?;
-            let svg_data_url = render_word_cloud_data_url(&result.word_counts);
-            if !svg_data_url.is_empty() {
-                result.word_cloud_image = Some(svg_data_url);
+            let data_url = render_word_cloud_for_platform(
+                &result.word_counts,
+                params.word_cloud_theme.as_deref(),
+            )
+            .await;
+            if !data_url.is_empty() {
+                result.word_cloud_image = Some(data_url);
             }
             check_cancelled(&cancel_token)?;
             emitter.emit("词云图已生成", 92);
@@ -601,6 +605,30 @@ fn check_cancelled(cancel: &CancelToken) -> Result<(), AnalysisError> {
         Err(AnalysisError::cancelled("分析已被取消"))
     } else {
         Ok(())
+    }
+}
+
+async fn render_word_cloud_for_platform(
+    word_counts: &[crate::types::ChartDatum],
+    word_cloud_theme: Option<&str>,
+) -> String {
+    #[cfg(windows)]
+    {
+        let theme = crate::wordcloud_gdi::WordCloudTheme::resolve(word_cloud_theme, None);
+        let words = word_counts.to_vec();
+        match tokio::task::spawn_blocking(move || {
+            crate::wordcloud_gdi::render_word_cloud_png_data_url(&words, theme)
+        })
+        .await
+        {
+            Ok(Ok(data_url)) => data_url,
+            Ok(Err(_)) | Err(_) => render_word_cloud_data_url(word_counts),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = word_cloud_theme;
+        render_word_cloud_data_url(word_counts)
     }
 }
 

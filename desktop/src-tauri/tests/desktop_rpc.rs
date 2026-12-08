@@ -1104,7 +1104,8 @@ async fn analysis_agent_delegation_display_projection_provenance_and_svg_png_exp
     let calls = analysis_backend.calls.lock().unwrap().clone();
     assert_eq!(calls.len(), 1);
     assert_eq!(calls[0].params.strategy.as_deref(), Some("all"));
-    assert_eq!(calls[0].params.generate_word_cloud_image, Some(false));
+    assert_eq!(calls[0].params.generate_word_cloud_image, Some(true));
+    assert_eq!(calls[0].params.word_cloud_theme.as_deref(), Some("light"));
     assert_eq!(calls[0].params.sample_size, Some(123));
     assert_eq!(calls[0].params.batch_size, Some(45));
 
@@ -1724,4 +1725,375 @@ async fn fast_failure_and_immediate_stop_preserve_event_order_and_release_slot()
         .dispatch(json!({"id": "bad-exp", "method": "analysis.export", "params": {"format": "markdown", "path": "out.md"}}))
         .unwrap();
     assert_eq!(sink.wait_response("bad-exp").await["error"], "没有可导出的分析结果");
+}
+
+#[tokio::test]
+async fn rerender_word_cloud_errors_when_missing_and_noops_when_disabled_or_empty() {
+    let dir = TempDir::new().unwrap();
+    let sink = RecordingSink::new();
+    let mut disabled_res = sample_analysis_result();
+    disabled_res.meta.chart_keys = vec!["sentiment_distribution".to_string()];
+    let analysis_backend = StubAnalysisBackend::new(disabled_res);
+
+    let backend = DesktopBackend::builder(
+        Arc::clone(&sink) as Arc<dyn EventSink>,
+        tokio::runtime::Handle::current(),
+    )
+    .store(RunStore::new(Some(dir.path().to_path_buf())).unwrap())
+    .analysis_backend(Arc::clone(&analysis_backend) as Arc<dyn AnalysisBackend>)
+    .emit_ready_on_first_request(false)
+    .build()
+    .unwrap();
+
+    // 1. No analysis yet -> exact Chinese error message.
+    let err = backend
+        .rerender_word_cloud(Some("dark".to_string()), None)
+        .await
+        .expect_err("must fail before any analysis");
+    assert_eq!(err, "暂无分析结果");
+
+    // 2. Analysis without `word_cloud` in chart_keys -> returns unchanged display JSON.
+    backend.seed_in_memory_dynamics(vec![sample_dynamic("d-1", "测试动态")]);
+    let after = sink.len();
+    backend
+        .dispatch(json!({
+            "id": "a-disabled",
+            "method": "analysis.start",
+            "params": {
+                "source": "dynamics",
+                "chart_keys": ["sentiment_distribution"],
+                "llm_config": {"api_key": "sk-test-12345", "model": "test-model"}
+            }
+        }))
+        .unwrap();
+    let _ = sink.wait_idle(after, "analysis").await;
+
+    let before_calls = analysis_backend.calls.lock().unwrap().len();
+    let unchanged = backend
+        .rerender_word_cloud(Some("dark".to_string()), Some("dark".to_string()))
+        .await
+        .expect("rerender should succeed as no-op");
+    assert_eq!(analysis_backend.calls.lock().unwrap().len(), before_calls);
+    assert!(unchanged.get("word_cloud_image").is_none());
+
+    // 3. Analysis with empty `word_counts` -> returns unchanged display JSON cleanly.
+    let mut empty_words = sample_analysis_result();
+    empty_words.word_counts.clear();
+    *analysis_backend.result.lock().unwrap() = Ok(empty_words);
+    let after2 = sink.len();
+    backend
+        .dispatch(json!({
+            "id": "a-empty-words",
+            "method": "analysis.start",
+            "params": {
+                "source": "dynamics",
+                "chart_keys": ["word_cloud"],
+                "llm_config": {"api_key": "sk-test-12345", "model": "test-model"}
+            }
+        }))
+        .unwrap();
+    let _ = sink.wait_idle(after2, "analysis").await;
+    let unchanged_empty = backend
+        .rerender_word_cloud(Some("dark".to_string()), None)
+        .await
+        .expect("rerender with empty word_counts must no-op cleanly");
+    assert!(unchanged_empty.get("word_cloud_image").is_none());
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn gdi_wordcloud_start_and_inplace_rerender_switches_themes_without_llm_and_updates_disk_and_export() {
+    fn decode_png_top_left_and_dims(raw: &[u8]) -> (u32, u32, [u8; 3]) {
+        assert!(raw.starts_with(b"\x89PNG\r\n\x1a\n"), "invalid PNG signature");
+        let decoder = png::Decoder::new(std::io::Cursor::new(raw));
+        let mut reader = decoder.read_info().expect("valid PNG header");
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).expect("valid PNG frame");
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(info.bit_depth, png::BitDepth::Eight);
+        (info.width, info.height, [buf[0], buf[1], buf[2]])
+    }
+
+    fn decode_data_url_png(data_url: &str) -> Vec<u8> {
+        let b64 = data_url
+            .strip_prefix("data:image/png;base64,")
+            .expect("expected data:image/png;base64, prefix");
+        base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .expect("valid base64 PNG")
+    }
+
+    // Real local mock OpenAI server counting every LLM request.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let llm_calls = Arc::new(AtomicUsize::new(0));
+    let llm_calls_srv = Arc::clone(&llm_calls);
+
+    let server_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let counter = Arc::clone(&llm_calls_srv);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                counter.fetch_add(1, Ordering::SeqCst);
+                let content = json!({
+                    "summary": "词云主题切换端到端测试",
+                    "summary_points": ["原生 GDI 词云正常生成"],
+                    "sentiment_counts": [{"name": "正向", "value": 4}],
+                    "topic_counts": [{"name": "性能体验", "value": 4}],
+                    "word_counts": [
+                        {"name": "内容质量", "value": 48},
+                        {"name": "原生引擎", "value": 36},
+                        {"name": "响应速度", "value": 28},
+                        {"name": "交互体验", "value": 22},
+                        {"name": "词云效果", "value": 18},
+                        {"name": "清晰度", "value": 15}
+                    ],
+                    "risk_points": [],
+                    "insights": ["渲染极快"],
+                    "notable_quotes": ["第一条精彩评论"]
+                })
+                .to_string();
+                let body = json!({"choices": [{"message": {"content": content}}]}).to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let ui_cfg_path = dir.path().join("ui.json");
+    fs::write(&ui_cfg_path, r#"{"theme":"dark","word_cloud_theme":"auto"}"#).unwrap();
+
+    let sink = RecordingSink::new();
+    let crawler = StubCommentCrawler::new(vec![
+        sample_comment(1, false, "第一条精彩评论，原生引擎响应速度极快", 20, "上海"),
+    ]);
+
+    let backend = DesktopBackend::builder(
+        Arc::clone(&sink) as Arc<dyn EventSink>,
+        tokio::runtime::Handle::current(),
+    )
+    .store(RunStore::new(Some(dir.path().join("runs"))).unwrap())
+    .assets_root(dir.path().join("assets"))
+    .ui_config_path(ui_cfg_path.clone())
+    .crawler_backend(Arc::clone(&crawler) as Arc<dyn CommentCrawlerBackend>)
+    .emit_ready_on_first_request(false)
+    .build()
+    .unwrap();
+
+    // 1. Persisted comment crawl + analysis with explicit `light` style.
+    backend
+        .dispatch(json!({
+            "id": "crawl-wc",
+            "method": "comments.start",
+            "params": {"input": "BV1xx411c7mD", "max_pages": 1}
+        }))
+        .unwrap();
+    let _ = sink.wait_idle(0, "comments").await;
+    let run_id = backend.last_comment_run_id();
+    assert!(!run_id.is_empty());
+
+    let after_a1 = sink.len();
+    backend
+        .dispatch(json!({
+            "id": "analyze-light",
+            "method": "analysis.start",
+            "params": {
+                "source": "comments",
+                "chart_keys": ["sentiment_distribution", "word_cloud"],
+                "word_cloud_theme": "light",
+                "ui_theme": "dark",
+                "llm_config": {
+                    "api_key": "sk-gdi-test-12345",
+                    "model": "test-model",
+                    "base_url": format!("http://{addr}/v1")
+                }
+            }
+        }))
+        .unwrap();
+    let _ = sink.wait_idle(after_a1, "analysis").await;
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 1);
+
+    let finished_light = sink.frames()[after_a1..]
+        .iter()
+        .find(|f| f["event"] == "finished" && f["mode"] == "analysis")
+        .expect("light analysis must finish")
+        .clone();
+    let light_res = &finished_light["result"];
+    let original_generated_at = light_res["meta"]["generated_at"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let light_url = light_res["word_cloud_image"].as_str().unwrap();
+    let light_path = light_res["word_cloud_image_path"].as_str().unwrap();
+    assert!(light_path.ends_with("word_cloud.png"));
+
+    let light_bytes = decode_data_url_png(light_url);
+    let (lw, lh, lbg) = decode_png_top_left_and_dims(&light_bytes);
+    assert_eq!((lw, lh), (1600, 880));
+    assert_eq!(lbg, [0xFF, 0xFF, 0xFF], "Light preset must have #FFFFFF background");
+    assert_eq!(fs::read(light_path).unwrap(), light_bytes);
+
+    // 2. In-place rerender -> `dark` with ZERO extra LLM calls!
+    let dark_display = backend
+        .rerender_word_cloud(Some("dark".to_string()), Some("light".to_string()))
+        .await
+        .expect("rerender dark must succeed");
+    assert_eq!(
+        llm_calls.load(Ordering::SeqCst),
+        1,
+        "rerender_word_cloud must NEVER invoke LLM"
+    );
+    assert_eq!(
+        dark_display["meta"]["generated_at"].as_str(),
+        Some(original_generated_at.as_str()),
+        "meta.generated_at must remain intact"
+    );
+    let dark_url = dark_display["word_cloud_image"].as_str().unwrap();
+    let dark_path = dark_display["word_cloud_image_path"].as_str().unwrap();
+    let dark_bytes = decode_data_url_png(dark_url);
+    let (dw, dh, dbg) = decode_png_top_left_and_dims(&dark_bytes);
+    assert_eq!((dw, dh), (1600, 880));
+    assert_eq!(dbg, [0x11, 0x18, 0x27], "Dark preset must have #111827 background");
+    assert_ne!(light_bytes, dark_bytes);
+    // On-disk asset overwritten atomically with new dark PNG!
+    assert_eq!(fs::read(dark_path).unwrap(), dark_bytes);
+    let run_root_png = backend
+        .agent_service()
+        .store()
+        .run_dir(&run_id, false)
+        .unwrap()
+        .join("assets")
+        .join("word_cloud.png");
+    assert_eq!(fs::read(&run_root_png).unwrap(), dark_bytes);
+
+    // `analysis.latest` returns the refreshed dark PNG immediately.
+    backend
+        .dispatch(json!({"id": "latest-dark", "method": "analysis.latest", "params": {}}))
+        .unwrap();
+    let latest_dark = sink.wait_response("latest-dark").await;
+    assert_eq!(latest_dark["ok"], true);
+    assert_eq!(latest_dark["result"], dark_display);
+
+    // 3. In-place rerender -> `auto` + `ui_theme = light` switches back to `#FFFFFF` without LLM.
+    let auto_light = backend
+        .rerender_word_cloud(Some("auto".to_string()), Some("light".to_string()))
+        .await
+        .expect("rerender auto/light must succeed");
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 1);
+    let auto_light_bytes = decode_data_url_png(auto_light["word_cloud_image"].as_str().unwrap());
+    assert_eq!(decode_png_top_left_and_dims(&auto_light_bytes).2, [0xFF, 0xFF, 0xFF]);
+
+    // 4. In-place rerender -> `None, None` falls back to disk `ui.json` (`auto` + `dark` -> `#111827`).
+    let disk_dark = backend
+        .rerender_word_cloud(None, None)
+        .await
+        .expect("rerender using ui.json fallback must succeed");
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 1);
+    let disk_dark_bytes = decode_data_url_png(disk_dark["word_cloud_image"].as_str().unwrap());
+    assert_eq!(decode_png_top_left_and_dims(&disk_dark_bytes).2, [0x11, 0x18, 0x27]);
+    assert_eq!(fs::read(&run_root_png).unwrap(), disk_dark_bytes);
+
+    // 5. Markdown export (both with explicit file_path asset and auto-resolved) exports the newly rerendered dark PNG!
+    let md_path = dir.path().join("rerendered_report.md");
+    backend
+        .dispatch(json!({
+            "id": "exp-rerendered-md",
+            "method": "analysis.export",
+            "params": {
+                "format": "markdown",
+                "path": md_path.to_string_lossy(),
+                "chart_assets": [
+                    {
+                        "key": "word_cloud",
+                        "title": "词云图",
+                        "filename": "word-cloud.png",
+                        "file_path": disk_dark["word_cloud_image_path"]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+    assert_eq!(sink.wait_response("exp-rerendered-md").await["ok"], true);
+    let exported_png = dir
+        .path()
+        .join("rerendered_report_assets")
+        .join("word-cloud.png");
+    assert_eq!(fs::read(&exported_png).unwrap(), disk_dark_bytes);
+    let md_content = fs::read_to_string(&md_path).unwrap();
+    assert!(md_content.contains("rerendered_report_assets/word-cloud.png"));
+
+    // Auto-export fallback without explicit `chart_assets` also writes the rerendered dark PNG!
+    let md_auto_path = dir.path().join("rerendered_auto.md");
+    backend
+        .dispatch(json!({
+            "id": "exp-rerendered-auto-md",
+            "method": "analysis.export",
+            "params": {
+                "format": "markdown",
+                "path": md_auto_path.to_string_lossy()
+            }
+        }))
+        .unwrap();
+    assert_eq!(sink.wait_response("exp-rerendered-auto-md").await["ok"], true);
+    let exported_auto_png = dir
+        .path()
+        .join("rerendered_auto_assets")
+        .join("word-cloud.png");
+    assert_eq!(fs::read(&exported_auto_png).unwrap(), disk_dark_bytes);
+
+    // 6. Direct in-memory dynamics analysis path persists to `analysis-assets/<dir>/word_cloud.png` and supports rerender!
+    backend.seed_in_memory_dynamics(vec![sample_dynamic("dyn-wc", "原生词云动态测试")]);
+    let after_dyn = sink.len();
+    backend
+        .dispatch(json!({
+            "id": "analyze-dyn-dark",
+            "method": "analysis.start",
+            "params": {
+                "source": "dynamics",
+                "chart_keys": ["word_cloud"],
+                "word_cloud_theme": "dark",
+                "ui_theme": "light",
+                "llm_config": {
+                    "api_key": "sk-gdi-test-12345",
+                    "model": "test-model",
+                    "base_url": format!("http://{addr}/v1")
+                }
+            }
+        }))
+        .unwrap();
+    let _ = sink.wait_idle(after_dyn, "analysis").await;
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 2);
+
+    let dyn_fin = sink.frames()[after_dyn..]
+        .iter()
+        .find(|f| f["event"] == "finished" && f["mode"] == "analysis")
+        .expect("dynamics analysis must finish")
+        .clone();
+    let dyn_path = dyn_fin["result"]["word_cloud_image_path"].as_str().unwrap();
+    assert!(dyn_path.ends_with("word_cloud.png"));
+    let dyn_dark_bytes = decode_data_url_png(dyn_fin["result"]["word_cloud_image"].as_str().unwrap());
+    assert_eq!(decode_png_top_left_and_dims(&dyn_dark_bytes).2, [0x11, 0x18, 0x27]);
+    assert_eq!(fs::read(dyn_path).unwrap(), dyn_dark_bytes);
+
+    let dyn_light = backend
+        .rerender_word_cloud(Some("light".to_string()), None)
+        .await
+        .expect("dynamics rerender light must succeed");
+    assert_eq!(llm_calls.load(Ordering::SeqCst), 2, "no extra LLM call on dynamics rerender");
+    let dyn_light_bytes = decode_data_url_png(dyn_light["word_cloud_image"].as_str().unwrap());
+    assert_eq!(decode_png_top_left_and_dims(&dyn_light_bytes).2, [0xFF, 0xFF, 0xFF]);
+    assert_eq!(fs::read(dyn_path).unwrap(), dyn_light_bytes);
+
+    server_handle.abort();
 }

@@ -61,6 +61,10 @@ impl BackendState {
         }
     }
 
+    fn backend_clone(&self) -> Result<DesktopBackend, String> {
+        self.backend.clone()
+    }
+
     fn shutdown(&self) {
         if let Ok(backend) = &self.backend {
             backend.shutdown();
@@ -82,6 +86,8 @@ impl Drop for BackendState {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct UiConfig {
     theme: String,
+    #[serde(default = "default_word_cloud_theme")]
+    word_cloud_theme: String,
     background_path: String,
     background_opacity: f64,
     background_blur: bool,
@@ -120,9 +126,22 @@ struct CustomModule {
     prompt: String,
 }
 
+fn default_word_cloud_theme() -> String {
+    "auto".to_string()
+}
+
+fn normalize_word_cloud_theme(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "light" => "light".to_string(),
+        "dark" => "dark".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
 fn default_ui_config() -> UiConfig {
     UiConfig {
         theme: "light".to_string(),
+        word_cloud_theme: default_word_cloud_theme(),
         background_path: String::new(),
         background_opacity: 0.22,
         background_blur: true,
@@ -210,6 +229,25 @@ fn send_sidecar_request(state: State<BackendState>, request: Value) -> Result<()
     state.dispatch(request)
 }
 
+#[tauri::command]
+async fn rerender_word_cloud(
+    state: State<'_, BackendState>,
+    word_cloud_theme: Option<String>,
+    ui_theme: Option<String>,
+) -> Result<Value, String> {
+    let backend = state.backend_clone()?;
+    let (disk_wc_theme, disk_ui_theme) = match read_ui_config_from_disk() {
+        Ok(cfg) => (Some(cfg.word_cloud_theme), Some(cfg.theme)),
+        Err(_) => (None, None),
+    };
+    backend
+        .rerender_word_cloud(
+            word_cloud_theme.or(disk_wc_theme),
+            ui_theme.or(disk_ui_theme),
+        )
+        .await
+}
+
 fn read_ui_config_from_disk() -> Result<UiConfig, String> {
     let path = ui_config_path()?;
     if !path.exists() {
@@ -234,6 +272,7 @@ fn normalize_ui_config(mut config: UiConfig) -> UiConfig {
     if config.theme != "dark" {
         config.theme = "light".to_string();
     }
+    config.word_cloud_theme = normalize_word_cloud_theme(&config.word_cloud_theme);
     if config.background_mode != "contain" {
         config.background_mode = "cover".to_string();
     }
@@ -466,6 +505,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             send_sidecar_request,
+            rerender_word_cloud,
             read_ui_config,
             write_ui_config,
             set_background_from_path,
@@ -596,5 +636,45 @@ mod tests {
         let normalized = normalize_custom_modules(modules);
         assert_eq!(normalized[0].title, "先来的");
         assert_eq!(normalized.len(), CUSTOM_MODULE_SAVED_LIMIT);
+    }
+
+    #[test]
+    fn legacy_ui_config_without_word_cloud_theme_defaults_to_auto() {
+        let legacy_json = r#"{
+            "theme": "dark",
+            "background_path": "",
+            "background_opacity": 0.22,
+            "background_blur": true,
+            "background_mode": "cover",
+            "background_version": null
+        }"#;
+        let parsed: UiConfig =
+            serde_json::from_str(legacy_json).expect("legacy ui.json must deserialize");
+        assert_eq!(parsed.word_cloud_theme, "auto");
+        let normalized = normalize_ui_config(parsed);
+        assert_eq!(normalized.theme, "dark");
+        assert_eq!(normalized.word_cloud_theme, "auto");
+    }
+
+    #[test]
+    fn word_cloud_theme_valid_values_persist_and_invalid_values_normalize_to_auto() {
+        for (input, expected) in [
+            ("auto", "auto"),
+            ("light", "light"),
+            ("dark", "dark"),
+            (" LIGHT ", "light"),
+            ("Dark", "dark"),
+            ("", "auto"),
+            ("sepia", "auto"),
+            ("rainbow", "auto"),
+        ] {
+            let mut cfg = default_ui_config();
+            cfg.word_cloud_theme = input.to_string();
+            let normalized = normalize_ui_config(cfg);
+            assert_eq!(
+                normalized.word_cloud_theme, expected,
+                "unexpected normalization for {input:?}"
+            );
+        }
     }
 }

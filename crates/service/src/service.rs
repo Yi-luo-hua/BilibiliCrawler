@@ -247,6 +247,7 @@ pub struct AnalyzeRequest {
     pub credentials: Option<LlmCredentials>,
     pub custom_modules: Option<Vec<CustomAnalysisModule>>,
     pub generate_word_cloud_image: Option<bool>,
+    pub word_cloud_theme: Option<String>,
     pub enforce_custom_module_limits: bool,
 }
 
@@ -261,6 +262,7 @@ impl AnalyzeRequest {
             credentials: None,
             custom_modules: None,
             generate_word_cloud_image: None,
+            word_cloud_theme: None,
             enforce_custom_module_limits: false,
         }
     }
@@ -300,6 +302,11 @@ impl AnalyzeRequest {
         self
     }
 
+    pub fn with_word_cloud_theme(mut self, theme: impl Into<String>) -> Self {
+        self.word_cloud_theme = Some(theme.into());
+        self
+    }
+
     pub fn with_enforce_custom_module_limits(mut self, enforce: bool) -> Self {
         self.enforce_custom_module_limits = enforce;
         self
@@ -329,6 +336,7 @@ pub struct CrawlAndAnalyzeRequest {
     pub credentials: Option<LlmCredentials>,
     pub custom_modules: Option<Vec<CustomAnalysisModule>>,
     pub generate_word_cloud_image: Option<bool>,
+    pub word_cloud_theme: Option<String>,
     pub enforce_custom_module_limits: bool,
 }
 
@@ -343,6 +351,7 @@ impl CrawlAndAnalyzeRequest {
             credentials: None,
             custom_modules: None,
             generate_word_cloud_image: None,
+            word_cloud_theme: None,
             enforce_custom_module_limits: false,
         }
     }
@@ -394,6 +403,11 @@ impl CrawlAndAnalyzeRequest {
 
     pub fn with_generate_word_cloud_image(mut self, generate: bool) -> Self {
         self.generate_word_cloud_image = Some(generate);
+        self
+    }
+
+    pub fn with_word_cloud_theme(mut self, theme: impl Into<String>) -> Self {
+        self.word_cloud_theme = Some(theme.into());
         self
     }
 
@@ -512,6 +526,14 @@ impl ResolvedAnalysisParams {
         if let Some(ref modules) = self.params.custom_modules {
             if !modules.is_empty() {
                 map.insert("custom_modules".to_string(), json!(modules));
+            }
+        }
+        if let Some(ref wc_theme) = self.params.word_cloud_theme {
+            if !wc_theme.trim().is_empty() {
+                map.insert(
+                    "word_cloud_theme".to_string(),
+                    Value::String(wc_theme.clone()),
+                );
             }
         }
         map
@@ -1324,6 +1346,7 @@ impl AgentService {
             req.credentials,
             req.custom_modules.as_deref(),
             req.generate_word_cloud_image,
+            req.word_cloud_theme.as_deref(),
             req.enforce_custom_module_limits,
         )?;
 
@@ -1363,6 +1386,7 @@ impl AgentService {
             req.credentials,
             req.custom_modules.as_deref(),
             req.generate_word_cloud_image,
+            req.word_cloud_theme.as_deref(),
             req.enforce_custom_module_limits,
         )?;
 
@@ -1689,6 +1713,7 @@ impl AgentService {
         credentials: Option<LlmCredentials>,
         custom_modules: Option<&[CustomAnalysisModule]>,
         generate_word_cloud_image: Option<bool>,
+        word_cloud_theme: Option<&str>,
         enforce_custom_module_limits: bool,
     ) -> Result<ResolvedAnalysisParams, ServiceError> {
         let chosen = match strategy.unwrap_or("sample").trim() {
@@ -1745,6 +1770,9 @@ impl AgentService {
             },
             llm_config: credentials_to_llm_config(&resolved_creds),
             generate_word_cloud_image,
+            word_cloud_theme: word_cloud_theme
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             enforce_custom_module_limits,
             ..AnalysisParams::default()
         };

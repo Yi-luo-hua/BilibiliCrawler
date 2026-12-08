@@ -1374,14 +1374,200 @@ async fn analyze_generates_svg_word_cloud_and_no_location_warning() {
         .await
         .unwrap();
 
-    // LLM omitted word_counts -> local word segmentation filled it -> SVG generated!
+    // LLM omitted word_counts -> local word segmentation filled it -> word cloud generated!
     assert!(!result.word_counts.is_empty());
     let img = result.word_cloud_image.as_deref().unwrap_or("");
+    #[cfg(windows)]
+    assert!(
+        img.starts_with("data:image/png;base64,"),
+        "Windows analyze() should generate GDI PNG word cloud, got prefix: {}",
+        &img[..img.len().min(40)]
+    );
+    #[cfg(not(windows))]
     assert!(img.starts_with("data:image/svg+xml;base64,"));
     // Region map enabled with 0 IP locations -> NO_LOCATION_WARNING attached.
     assert!(result.warnings.iter().any(|w| w == NO_LOCATION_WARNING));
     assert!(result.report_markdown.contains("本次运行没有获取到任何评论 IP 属地"));
     assert!(!result.report_markdown.contains("BILIBILI_COOKIE"));
+}
+
+#[test]
+fn word_cloud_theme_resolution_covers_explicit_auto_and_unknown_values() {
+    assert_eq!(WordCloudTheme::resolve(Some("light"), Some("dark")), WordCloudTheme::Light);
+    assert_eq!(WordCloudTheme::resolve(Some("LIGHT"), None), WordCloudTheme::Light);
+    assert_eq!(WordCloudTheme::resolve(Some("dark"), Some("light")), WordCloudTheme::Dark);
+    assert_eq!(WordCloudTheme::resolve(Some(" dark "), None), WordCloudTheme::Dark);
+    assert_eq!(WordCloudTheme::resolve(Some("auto"), Some("dark")), WordCloudTheme::Dark);
+    assert_eq!(WordCloudTheme::resolve(Some("auto"), Some("light")), WordCloudTheme::Light);
+    assert_eq!(WordCloudTheme::resolve(Some("auto"), None), WordCloudTheme::Light);
+    assert_eq!(WordCloudTheme::resolve(None, Some("dark")), WordCloudTheme::Dark);
+    assert_eq!(WordCloudTheme::resolve(None, None), WordCloudTheme::Light);
+    assert_eq!(WordCloudTheme::resolve(Some("sepia"), Some("dark")), WordCloudTheme::Dark);
+    assert_eq!(WordCloudTheme::resolve(Some("sepia"), Some("light")), WordCloudTheme::Light);
+    assert_eq!(WordCloudTheme::Light.as_str(), "light");
+    assert_eq!(WordCloudTheme::Dark.as_str(), "dark");
+}
+
+#[cfg(windows)]
+#[test]
+fn gdi_wordcloud_light_and_dark_presets_render_valid_deterministic_1600x880_pngs() {
+    assert!(render_word_cloud_png_bytes(&[], WordCloudTheme::Light)
+        .unwrap()
+        .is_empty());
+    assert!(render_word_cloud_png_data_url(
+        &[ChartDatum::value_item("这个", 10)],
+        WordCloudTheme::Dark
+    )
+    .unwrap()
+    .is_empty());
+
+    let words: Vec<ChartDatum> = [
+        ("隐私", 100),
+        ("数据", 96),
+        ("心理操控", 78),
+        ("监控", 76),
+        ("标签效应", 68),
+        ("厂商服务", 66),
+        ("AI", 64),
+        ("低语耳环", 52),
+        ("第三方", 50),
+        ("心率", 46),
+        ("伦理", 42),
+        ("商业滥用", 38),
+        ("电子脚镣", 38),
+        ("大数据", 36),
+        ("本地部署", 36),
+        ("自我认同", 34),
+        ("社会监控", 32),
+        ("行为矫正", 30),
+        ("价格歧视", 28),
+        ("信息茧房", 26),
+        ("思考能力", 25),
+        ("开源", 22),
+        ("元认知", 22),
+        ("传感器", 20),
+        ("决策权", 20),
+        ("消费主义", 19),
+        ("自由度", 18),
+        ("法律风险", 18),
+        ("批判思维", 17),
+        ("算法偏见", 16),
+    ]
+    .into_iter()
+    .map(|(w, v)| ChartDatum::value_item(w, v))
+    .collect();
+
+    let decode_rgb = |bytes: &[u8]| -> (u32, u32, Vec<u8>) {
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "missing PNG signature");
+        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut reader = decoder.read_info().expect("valid PNG header");
+        let mut buf = vec![0u8; reader.output_buffer_size()];
+        let info = reader.next_frame(&mut buf).expect("valid PNG frame");
+        assert_eq!(info.color_type, png::ColorType::Rgb);
+        assert_eq!(info.bit_depth, png::BitDepth::Eight);
+        buf.truncate(info.buffer_size());
+        (info.width, info.height, buf)
+    };
+
+    let t_light = Instant::now();
+    let light_bytes_1 = render_word_cloud_png_bytes(&words, WordCloudTheme::Light).unwrap();
+    let light_ms = t_light.elapsed().as_secs_f64() * 1000.0;
+    let light_bytes_2 = render_word_cloud_png_bytes(&words, WordCloudTheme::Light).unwrap();
+    assert_eq!(
+        light_bytes_1, light_bytes_2,
+        "Light GDI PNG must be 100% deterministic"
+    );
+
+    let (lw, lh, light_rgb) = decode_rgb(&light_bytes_1);
+    assert_eq!((lw, lh), (1600, 880));
+    assert_eq!(&light_rgb[0..3], &[0xFF, 0xFF, 0xFF], "Light top-left bg must be #FFFFFF");
+    let light_ink = light_rgb
+        .chunks_exact(3)
+        .filter(|px| *px != [0xFF, 0xFF, 0xFF])
+        .count();
+    assert!(light_ink > 5_000, "Light PNG must contain substantial ink pixels, got {light_ink}");
+
+    let t_dark = Instant::now();
+    let dark_bytes_1 = render_word_cloud_png_bytes(&words, WordCloudTheme::Dark).unwrap();
+    let dark_ms = t_dark.elapsed().as_secs_f64() * 1000.0;
+    let dark_bytes_2 = render_word_cloud_png_bytes(&words, WordCloudTheme::Dark).unwrap();
+    assert_eq!(
+        dark_bytes_1, dark_bytes_2,
+        "Dark GDI PNG must be 100% deterministic"
+    );
+    assert_ne!(light_bytes_1, dark_bytes_1);
+
+    let (dw, dh, dark_rgb) = decode_rgb(&dark_bytes_1);
+    assert_eq!((dw, dh), (1600, 880));
+    assert_eq!(&dark_rgb[0..3], &[0x11, 0x18, 0x27], "Dark top-left bg must be #111827");
+    let dark_ink = dark_rgb
+        .chunks_exact(3)
+        .filter(|px| *px != [0x11, 0x18, 0x27])
+        .count();
+    assert!(dark_ink > 5_000, "Dark PNG must contain substantial ink pixels, got {dark_ink}");
+
+    let data_url = render_word_cloud_png_data_url(&words, WordCloudTheme::Dark).unwrap();
+    assert!(data_url.starts_with("data:image/png;base64,"));
+    let decoded = BASE64_STANDARD
+        .decode(data_url.trim_start_matches("data:image/png;base64,"))
+        .unwrap();
+    assert_eq!(decoded, dark_bytes_1);
+
+    eprintln!(
+        "GDI PNG benchmark (30 words, 1600x880): Light={light_ms:.2}ms ({} KB), Dark={dark_ms:.2}ms ({} KB)",
+        light_bytes_1.len() / 1024,
+        dark_bytes_1.len() / 1024
+    );
+    assert!(light_ms < 5000.0 && dark_ms < 5000.0, "GDI render unexpectedly slow");
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn analyze_respects_word_cloud_theme_param_for_dark_png() {
+    let server = MockServer::from_sequence(vec![MockResponse::ok_chat_content(
+        &json!({
+            "summary": "暗色词云参数测试",
+            "word_counts": [
+                {"name": "内容质量", "value": 40},
+                {"name": "性能优化", "value": 25},
+                {"name": "交互体验", "value": 18}
+            ],
+            "risk_points": [],
+            "insights": ["测试"],
+            "notable_quotes": []
+        })
+        .to_string(),
+    )])
+    .await;
+
+    let comments = vec![make_comment(1, "内容质量与性能优化很棒", 10, "上海", json!(5))];
+    let params = AnalysisParams {
+        source: Some("comments".to_string()),
+        chart_keys: Some(vec!["word_cloud".to_string()]),
+        word_cloud_theme: Some("dark".to_string()),
+        llm_config: LlmConfig {
+            api_key: TEST_KEY.to_string(),
+            base_url: server.base_url.clone(),
+            model: "test-model".to_string(),
+        },
+        ..Default::default()
+    };
+
+    let result = LlmAnalysisProcessor::new()
+        .analyze(&comments, &[], &params, None, None)
+        .await
+        .unwrap();
+    let img = result.word_cloud_image.as_deref().unwrap();
+    let b64 = img
+        .strip_prefix("data:image/png;base64,")
+        .expect("expected PNG data URL");
+    let raw = BASE64_STANDARD.decode(b64).unwrap();
+    let decoder = png::Decoder::new(std::io::Cursor::new(&raw));
+    let mut reader = decoder.read_info().unwrap();
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).unwrap();
+    assert_eq!((info.width, info.height), (1600, 880));
+    assert_eq!(&buf[0..3], &[0x11, 0x18, 0x27]);
 }
 
 // ---------------------------------------------------------------------------

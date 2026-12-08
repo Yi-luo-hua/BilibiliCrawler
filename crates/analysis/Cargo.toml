@@ -23,3 +23,6 @@ url = "2"
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(windows)'.dependencies]
+png = "0.17"
