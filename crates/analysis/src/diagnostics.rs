@@ -986,10 +986,7 @@ pub async fn diagnose(options: &DiagnoseOptions) -> Result<DoctorReport, Analysi
         mcp: McpDiagnostic {
             installed: options.mcp_installed,
             version: scrub_opt(options.mcp_version.clone()),
-            note: scrub(
-                "MCP 服务需要 bilibili-crawler[mcp]（源码可用 requirements-agent.txt）；普通 CLI 和本诊断不要求安装 SDK。"
-                    .to_string(),
-            ),
+            note: scrub("内置原生 Rust MCP stdio 服务器；无需安装 Python 或额外 SDK。".to_string()),
         },
         runs: RunsDirectoryDiagnostic {
             path: scrub(runs.path),

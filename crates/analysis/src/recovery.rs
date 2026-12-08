@@ -1,13 +1,11 @@
 //! Recovery guidance shared by CLI and MCP adapters.
-//!
-//! Full parity with `bilibili_crawler/service/recovery.py`.
 
 use crate::types::{ErrorCode, RunStatus, TaskSnapshot};
 
 /// Build an actionable recovery hint when analysis failed after comments were saved.
 pub fn analysis_recovery_hint(snapshot: &TaskSnapshot, cli: bool) -> String {
     let command = if cli {
-        format!("python -m bilibili_crawler analyze-run {}", snapshot.run_id)
+        format!("bilibili-crawler analyze-run {}", snapshot.run_id)
     } else {
         format!("analyze_run(run_id=\"{}\")", snapshot.run_id)
     };

@@ -1702,7 +1702,8 @@ fn recovery_hints_match_python_guidance_and_guards() {
         .insert("comments_json".to_string(), "/tmp/comments.json".to_string());
     let cli_hint = analysis_recovery_hint(&snapshot, true);
     assert!(cli_hint.contains("请修正 API Key 或服务权限"));
-    assert!(cli_hint.contains("python -m bilibili_crawler analyze-run 20260604-120000-deadbeef"));
+    assert!(cli_hint.contains("bilibili-crawler analyze-run 20260604-120000-deadbeef"));
+    assert!(!cli_hint.contains("python -m bilibili_crawler"));
 
     let mcp_hint = analysis_recovery_hint(&snapshot, false);
     assert!(mcp_hint.contains("analyze_run(run_id=\"20260604-120000-deadbeef\")"));
@@ -1750,6 +1751,9 @@ async fn diagnostics_read_only_profile_scrubbing_and_models_probe() {
     .unwrap();
 
     assert!(report.ok);
+    assert!(report.mcp.note.contains("内置原生 Rust MCP"));
+    assert!(!report.mcp.note.contains("requirements-agent.txt"));
+    assert!(!report.mcp.note.contains("bilibili-crawler[mcp]"));
     assert_eq!(report.profile.model.as_deref(), Some("中文模型"));
     assert_eq!(
         report.profile.credential_source.as_deref(),

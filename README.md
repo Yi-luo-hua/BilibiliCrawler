@@ -51,7 +51,7 @@
 - **动态与关注流爬取**：支持指定用户 UID 空间动态，或通过 App 扫码登录（零依赖 SVG 二维码渲染）抓取个人关注页动态流。
 - **并发分批 LLM 舆论洞察**：对接兼容 OpenAI 格式的大语言模型（支持自定义 Base URL、模型名与 Key），通过并发分批请求与统一 HTTP/2 连接池加速抽样聚合与全量分批分析，输出情绪占比、主题排行、社会学/心理学深度透视与自定义分析视角。
 - **零依赖矢量可视化呈现**：情绪分布环形图、主题排行条形图、时间热度趋势、用户等级分布、全国/海外地域地图热力图，以及基于词频的客户端零依赖矢量 SVG 词云渲染与导出；桌面图标 PNG 资源压缩瘦身 97.8%。
-- **原生内置 MCP (Model Context Protocol)**：原生 Rust 可执行文件通过 `bilibili-crawler mcp` 直接提供 stdio JSON-RPC 2.0 MCP 服务（同时保留 PyPI Python 包分发），AI Agent（Claude Desktop、Antigravity、Cursor、Cline 等）无需启动桌面端或 Python 环境即可直接调用爬取与分析工具。
+- **原生内置 MCP (Model Context Protocol)**：原生 Rust 可执行文件通过 `bilibili-crawler mcp` 直接提供 stdio JSON-RPC 2.0 MCP 服务，AI Agent（Claude Desktop、Antigravity、Cursor、Cline 等）无需启动桌面端或 Python 环境即可直接调用爬取与分析工具。
 - **严密的安全设计**：LLM 凭据全程内存保密与自动脱敏、绝不落盘进报告与日志；抓取的评论内容自动封装安全标记 `<untrusted-data>`，防止 Prompt 注入攻击；CSV 导出内置防公式注入保护。
 
 ---
@@ -70,7 +70,7 @@
 | **交互式图表展示** | ✅ (Recharts + 地图) | ❌ | ❌ |
 | **矢量词云图生成 (SVG)** | ✅ (客户端零依赖渲染) | ✅ (内置纯 Rust SVG) | ✅ (内置纯 Rust SVG) |
 | **报告导出格式** | CSV / Markdown / JSON | CSV / Markdown / JSON | 结构化 ToolResult / 相对文件路径 |
-| **运行依赖环境** | 仅 Windows 10/11 x64<br>(**原生 Rust，免 Python**) | 原生单文件 `bilibili-crawler` (**免 Python**)<br>或可选 Python 3.10+ (PyPI) | 原生 `bilibili-crawler mcp` (**免 Python**)<br>或可选 Python 3.10+ (PyPI) |
+| **运行依赖环境** | 仅 Windows 10/11 x64<br>(**原生 Rust，免 Python**) | 原生单文件 `bilibili-crawler` (**免 Python**) | 原生 `bilibili-crawler mcp` (**免 Python**) |
 
 ---
 
@@ -125,7 +125,6 @@ cargo build --release --locked -p bilibili_crawler_cli
 > **提示**：
 > - **LLM 凭据**：仅分析类工具需要；纯爬取无需配置。若本机已在桌面端配置过 LLM，MCP 会自动发现并复用，无需在配置中明文写 Key。
 > - **BILIBILI_COOKIE**：可选配置。配置后 B 站返回评论的 IP 属地；留空则匿名爬取（属地字段为空）。
-> - **可选 Python 分发**：如需使用 PyPI Python 包，也可通过 `pip install "bilibili-crawler[mcp]"` 安装并使用 `bilibili-crawler-mcp`。
 > - 完整工具清单（`crawl_and_analyze`、`crawl_comments`、`analyze_run`、`get_task_status`、`stop_task`、`list_runs`、`delete_run`）及调用说明详见 [docs/MCP.md](docs/MCP.md)。
 
 ---
@@ -208,7 +207,7 @@ corepack pnpm --dir desktop install --frozen-lockfile
 # 2. 启动桌面开发模式（Tauri + 原生进程内 Rust 后端热重载）
 corepack pnpm --dir desktop tauri dev
 
-# 3. 编译原生 CLI + MCP 二进制（如已包含 crates/cli）
+# 3. 编译原生 CLI + MCP 二进制
 cargo build --release --locked -p bilibili_crawler_cli
 ```
 
@@ -220,10 +219,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 # 前端类型检查与单元测试
 corepack pnpm --dir desktop typecheck
-node --experimental-strip-types --test desktop\tests\*.test.ts
-
-# 可选：旧版 Python 包回归测试（仅维护 PyPI 兼容层时需要）
-python -m unittest discover -s tests -v
+corepack pnpm --dir desktop test:unit
 ```
 
 ### 3. 构建纯 Rust Windows 安装包
@@ -252,10 +248,8 @@ BilibiliCrawler/
 ├─ desktop/                # Tauri 2 + React 19 桌面应用源码
 │  ├─ src/                 # 前端界面、组件、零依赖 SVG 词云/二维码与状态机
 │  └─ src-tauri/           # 原生进程内 Rust 后端桥接、Tauri 配置与 NSIS 升级清理钩子
-├─ bilibili_crawler/       # 兼容保留的 PyPI Python 包实现
 ├─ docs/                   # 专项设计文档、MCP 规范与发布记录
-├─ scripts/                # 纯 Rust NSIS 构建脚本与包审计工具
-├─ tests/                  # Python 兼容层回归测试套件
+├─ scripts/                # 纯 Rust NSIS 安装包构建脚本 (`build_installer.ps1`)
 └─ CHANGELOG.md            # 完整历史版本更新日志
 ```
 

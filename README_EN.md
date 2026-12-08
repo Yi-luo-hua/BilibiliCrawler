@@ -51,7 +51,7 @@ If you encounter any bugs or have feature requests, feel free to open an Issue!
 - **Dynamic Posts & Following Feed**: Crawl dynamic posts from any user space via UID, or log in via Bilibili App QR code (zero-dependency SVG QR rendering) to fetch your personal following feed.
 - **Concurrent Batched LLM Sentiment & Opinion Analysis**: Integrates with OpenAI-compatible LLMs (custom Base URL, Model name, and API Key) using a shared HTTP/2 + native TLS client and bounded concurrent batch execution for faster sample aggregation and full-batch analysis, generating sentiment breakdowns, topic rankings, sociological/psychological perspectives, and custom prompt angles.
 - **Zero-Dependency Vector Visualizations**: Interactive sentiment donut charts, topic ranking bar charts, regional China/overseas heatmaps, timeline trends, user level distributions, and zero-dependency client-side SVG word clouds directly from `word_counts` (with compressed desktop PNG icons reduced by 97.8%).
-- **Built-In Native MCP (Model Context Protocol) Server**: Run `bilibili-crawler mcp` from the single native Rust binary to expose a stdio JSON-RPC 2.0 MCP server with zero Python runtime required (while keeping the optional PyPI package available). AI Agents (Claude Desktop, Cursor, Antigravity, Cline, etc.) can invoke all 7 crawling and analysis tools directly.
+- **Built-In Native MCP (Model Context Protocol) Server**: Run `bilibili-crawler mcp` from the single native Rust binary to expose a stdio JSON-RPC 2.0 MCP server with zero Python runtime required. AI Agents (Claude Desktop, Cursor, Antigravity, Cline, etc.) can invoke all 7 crawling and analysis tools directly.
 - **Security-First Architecture**: LLM keys are held in memory only and scrubbed from reports and logs. Crawled comments are wrapped in `<untrusted-data>` tags to defend against prompt injection. CSV exports include Excel formula injection protection.
 
 ---
@@ -70,7 +70,7 @@ BilibiliCrawler provides a native desktop GUI and a unified headless CLI / MCP s
 | **Interactive Visual Charts** | ✅ (Recharts + Maps) | ❌ | ❌ |
 | **Vector Word Cloud Generation (SVG)** | ✅ (Client-side zero-dep SVG) | ✅ (Built-in pure-Rust SVG) | ✅ (Built-in pure-Rust SVG) |
 | **Report Export Formats** | CSV / Markdown / JSON | CSV / Markdown / JSON | Structured ToolResult / Relative file paths |
-| **Runtime Environment** | Windows 10/11 x64<br>(**Pure Rust, No Python**) | Native `bilibili-crawler` binary (**No Python**)<br>or optional Python 3.10+ (PyPI) | Native `bilibili-crawler mcp` (**No Python**)<br>or optional Python 3.10+ (PyPI) |
+| **Runtime Environment** | Windows 10/11 x64<br>(**Pure Rust, No Python**) | Native `bilibili-crawler` binary (**No Python**) | Native `bilibili-crawler mcp` (**No Python**) |
 
 ---
 
@@ -125,7 +125,6 @@ Add the following to your MCP client configuration (e.g., Claude Desktop's `clau
 > **Notes**:
 > - **LLM Credentials**: Only required for analysis tools. If you have already configured LLM credentials in the desktop app, the MCP server will automatically discover and reuse them—no need to enter plaintext keys in the JSON config.
 > - **BILIBILI_COOKIE**: Optional. Enables Bilibili to return comment IP locations. If omitted, comments are crawled anonymously (IP locations remain empty).
-> - **Optional PyPI Distribution**: Users who prefer Python can still install via `pip install "bilibili-crawler[mcp]"` and invoke `bilibili-crawler-mcp`.
 > - For full tool specifications (`crawl_and_analyze`, `crawl_comments`, `analyze_run`, `get_task_status`, `stop_task`, `list_runs`, `delete_run`), see [docs/MCP.md](docs/MCP.md).
 
 ---
@@ -208,7 +207,7 @@ corepack pnpm --dir desktop install --frozen-lockfile
 # 2. Start development server (Tauri + in-process Rust backend with Hot Reloading)
 corepack pnpm --dir desktop tauri dev
 
-# 3. Build native CLI + MCP binary (when crates/cli is present)
+# 3. Build native CLI + MCP binary
 cargo build --release --locked -p bilibili_crawler_cli
 ```
 
@@ -220,10 +219,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 # Frontend typecheck & unit tests
 corepack pnpm --dir desktop typecheck
-node --experimental-strip-types --test desktop\tests\*.test.ts
-
-# Optional: legacy Python package regression suite (for PyPI compatibility layer)
-python -m unittest discover -s tests -v
+corepack pnpm --dir desktop test:unit
 ```
 
 ### 3. Build Pure-Rust Windows Installer
@@ -252,10 +248,8 @@ BilibiliCrawler/
 ├─ desktop/                # Tauri 2 + React 19 desktop application
 │  ├─ src/                 # React UI, components, zero-dep SVG word cloud/QR & state machines
 │  └─ src-tauri/           # In-process Rust desktop backend bridge, Tauri config & NSIS upgrade cleanup hooks
-├─ bilibili_crawler/       # Optional legacy Python package for PyPI compatibility
 ├─ docs/                   # Technical specs, MCP documentation & release notes
-├─ scripts/                # Pure-Rust NSIS build script & package audit tooling
-├─ tests/                  # Python compatibility regression test suite
+├─ scripts/                # Pure-Rust NSIS installer build script (`build_installer.ps1`)
 └─ CHANGELOG.md            # Comprehensive release changelog
 ```
 
