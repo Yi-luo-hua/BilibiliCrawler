@@ -46,31 +46,31 @@
 
 ## ✨ 核心特性
 
-- **完整深度的评论抓取**：全面支持视频（BV/AV）、动态、专栏文章评论；支持完整楼中楼回复自动递归分页抓取，`max_pages=0` 可完整爬取全部评论。
-- **动态与关注流爬取**：支持指定用户 UID 空间动态，或通过 App 扫码登录抓取个人关注页动态流。
-- **LLM 舆论深度洞察**：对接兼容 OpenAI 格式的大语言模型（支持自定义 Base URL、模型名与 Key），支持抽样聚合与全量分批分析，输出情绪占比、主题排行、社会学/心理学深度透视与自定义分析视角。
-- **丰富的可视化呈现**：情绪分布环形图、主题排行条形图、时间热度趋势、用户等级分布、全国/海外地域地图热力图及 Python 词云图生成。
-- **现代化桌面体验**：基于 **Tauri 2 + React 19 + TypeScript + TailwindCSS** 打造，轻量原生，支持浅色/暗色主题、磨砂玻璃拟态、本地壁纸背景与毛玻璃特效。
-- **原生支持 MCP (Model Context Protocol)**：已发布至 PyPI，AI Agent（Claude Desktop、Antigravity、Cursor、Cline 等）无需启动桌面端，即可越过界面直接调用爬取与分析工具。
-- **严密的安全设计**：LLM 凭据全程内存保密、绝不落盘与进日志；抓取的评论内容自动封装安全标记 `<untrusted-data>`，防止 Prompt 注入攻击；CSV 导出内置防公式注入保护。
+- **统一纯 Rust 原生架构**：桌面客户端采用 **Tauri 2 + 进程内异步 Rust 后端 + React 19 + TypeScript + TailwindCSS**，彻底移除 Python sidecar 子进程与 PyInstaller 运行时（零 Python、matplotlib、numpy、Pillow、Tcl/Tk 打包负担），同时提供单文件原生 `bilibili-crawler` CLI 与内置 MCP Server。
+- **高吞吐并发评论抓取**：全面支持视频（BV/AV）、动态、专栏文章评论；采用流水线分页、受控并发楼中楼回复拉取与内联回复复用，全链路启用 HTTP/2 与系统原生 TLS（Windows Schannel），`max_pages=0` 可完整爬取全部评论。
+- **动态与关注流爬取**：支持指定用户 UID 空间动态，或通过 App 扫码登录（零依赖 SVG 二维码渲染）抓取个人关注页动态流。
+- **并发分批 LLM 舆论洞察**：对接兼容 OpenAI 格式的大语言模型（支持自定义 Base URL、模型名与 Key），通过并发分批请求与统一 HTTP/2 连接池加速抽样聚合与全量分批分析，输出情绪占比、主题排行、社会学/心理学深度透视与自定义分析视角。
+- **零依赖矢量可视化呈现**：情绪分布环形图、主题排行条形图、时间热度趋势、用户等级分布、全国/海外地域地图热力图，以及基于词频的客户端零依赖矢量 SVG 词云渲染与导出；桌面图标 PNG 资源压缩瘦身 97.8%。
+- **原生内置 MCP (Model Context Protocol)**：原生 Rust 可执行文件通过 `bilibili-crawler mcp` 直接提供 stdio JSON-RPC 2.0 MCP 服务（同时保留 PyPI Python 包分发），AI Agent（Claude Desktop、Antigravity、Cursor、Cline 等）无需启动桌面端或 Python 环境即可直接调用爬取与分析工具。
+- **严密的安全设计**：LLM 凭据全程内存保密与自动脱敏、绝不落盘进报告与日志；抓取的评论内容自动封装安全标记 `<untrusted-data>`，防止 Prompt 注入攻击；CSV 导出内置防公式注入保护。
 
 ---
 
 ## ⚖️ 使用形态与能力对照
 
-本项目提供桌面端与命令行/MCP 两套使用形态，请根据场景选择：
+本项目提供桌面端与原生命令行/MCP 两套使用形态，请根据场景选择：
 
 | 功能模块 | 桌面客户端 (GUI) | 命令行 (CLI) | MCP Server (AI Agent) |
 | :--- | :---: | :---: | :---: |
 | **视频 / 动态 / 专栏评论爬取** | ✅ (支持主评论+楼中楼) | ✅ | ✅ |
 | **用户空间动态 / 关注流动态** | ✅ (含 B 站扫码登录) | ❌ | ❌ |
 | **IP 属地解析** | ✅ (需扫码登录) | ✅ (配置 `BILIBILI_COOKIE`) | ✅ (配置 `BILIBILI_COOKIE`) |
-| **LLM 舆论分析** | ✅ (抽样 / 全量) | ✅ | ✅ |
+| **LLM 舆论分析** | ✅ (并发抽样 / 全量分批) | ✅ | ✅ |
 | **自定义分析视角 (Prompt)** | ✅ | ✅ | ✅ |
 | **交互式图表展示** | ✅ (Recharts + 地图) | ❌ | ❌ |
-| **词云图生成 (PNG)** | ✅ (内置支持) | ✅ (需 `[analysis]` extra) | ✅ (需 `[analysis]` extra) |
+| **矢量词云图生成 (SVG)** | ✅ (客户端零依赖渲染) | ✅ (内置纯 Rust SVG) | ✅ (内置纯 Rust SVG) |
 | **报告导出格式** | CSV / Markdown / JSON | CSV / Markdown / JSON | 结构化 ToolResult / 相对文件路径 |
-| **运行依赖环境** | 仅 Windows 10/11 x64<br>(**免安装 Python**) | Python 3.10+ | Python 3.10+ |
+| **运行依赖环境** | 仅 Windows 10/11 x64<br>(**原生 Rust，免 Python**) | 原生单文件 `bilibili-crawler` (**免 Python**)<br>或可选 Python 3.10+ (PyPI) | 原生 `bilibili-crawler mcp` (**免 Python**)<br>或可选 Python 3.10+ (PyPI) |
 
 ---
 
@@ -79,7 +79,7 @@
 ### 方式一：桌面客户端（推荐普通用户，免 Python 环境）
 
 1. 前往 [GitHub Releases](https://github.com/Yi-luo-hua/BilibiliCrawler/releases) 下载最新的 Windows 安装包（如 `BilibiliCrawler-Setup-3.9.1-x64.exe`）。
-2. 双击安装后直接从桌面或开始菜单启动即可，**无需预装 Python、Node.js 或任何运行库**。
+2. 双击安装后直接从桌面或开始菜单启动即可，**纯 Rust 原生进程内后端，无需预装 Python、Node.js 或任何运行库**。从旧版 v3.x 覆盖升级时，安装器会自动安全清理遗留的旧 Python sidecar 文件并保护历史运行数据。
 3. 界面展示：
 
 <div align="center">
@@ -91,16 +91,15 @@
 
 ### 方式二：MCP 协议接入（推荐 AI Agent）
 
-本项目已发布至 PyPI，任何支持 MCP 协议的 Agent 客户端均可轻松集成：
+推荐直接使用零依赖的原生 Rust 单文件 `bilibili-crawler`（内置 `mcp` 子命令），无需配置 Python 虚拟环境：
 
-#### 1. 安装包与环境配置
+#### 1. 获取或编译原生二进制
 ```powershell
-# 推荐新建专用虚拟环境
-python -m venv .venv-agent
-.venv-agent\Scripts\pip install "bilibili-crawler[mcp]"
+# 从源码编译统一 CLI + MCP 可执行文件（或直接从 Release 获取 bilibili-crawler.exe）
+cargo build --release --locked -p bilibili_crawler_cli
 
-# 验证安装
-.venv-agent\Scripts\bilibili-crawler doctor
+# 验证运行环境与凭据发现（严格只读）
+.\target\release\bilibili-crawler.exe doctor
 ```
 
 #### 2. 配置到 MCP 客户端
@@ -110,14 +109,13 @@ python -m venv .venv-agent
 {
   "mcpServers": {
     "bilibili-crawler": {
-      "command": "C:/path/to/.venv-agent/Scripts/bilibili-crawler-mcp.exe",
-      "args": [],
+      "command": "C:/path/to/bilibili-crawler.exe",
+      "args": ["mcp"],
       "env": {
         "BILIBILI_LLM_BASE_URL": "https://api.openai.com/v1",
         "BILIBILI_LLM_MODEL": "gpt-4o-mini",
         "BILIBILI_LLM_API_KEY": "sk-...",
-        "BILIBILI_COOKIE": "SESSDATA=<your_sessdata>; bili_jct=<your_jct>",
-        "PYTHONIOENCODING": "utf-8"
+        "BILIBILI_COOKIE": "SESSDATA=<your_sessdata>; bili_jct=<your_jct>"
       }
     }
   }
@@ -127,7 +125,8 @@ python -m venv .venv-agent
 > **提示**：
 > - **LLM 凭据**：仅分析类工具需要；纯爬取无需配置。若本机已在桌面端配置过 LLM，MCP 会自动发现并复用，无需在配置中明文写 Key。
 > - **BILIBILI_COOKIE**：可选配置。配置后 B 站返回评论的 IP 属地；留空则匿名爬取（属地字段为空）。
-> - 完整工具清单（`crawl_and_analyze`、`get_task_status`、`stop_task` 等）及调用说明详见 [docs/MCP.md](docs/MCP.md)。
+> - **可选 Python 分发**：如需使用 PyPI Python 包，也可通过 `pip install "bilibili-crawler[mcp]"` 安装并使用 `bilibili-crawler-mcp`。
+> - 完整工具清单（`crawl_and_analyze`、`crawl_comments`、`analyze_run`、`get_task_status`、`stop_task`、`list_runs`、`delete_run`）及调用说明详见 [docs/MCP.md](docs/MCP.md)。
 
 ---
 
@@ -196,43 +195,47 @@ bilibili-crawler analyze-run "20260928-120000-video-BV1GJ411x7h7" `
 
 ### 开发环境要求
 - **操作系统**：Windows 10/11 x64
-- **Node.js**：20+ (推荐使用 `pnpm 10.28.0+`)
-- **Python**：3.10+ (正式安装包发布需 CPython 3.13.15 x64)
-- **Rust**：Stable MSVC 工具链
+- **Rust**：Stable MSVC 工具链（统一后端、CLI、MCP 与桌面宿主）
+- **Node.js**：20+（使用 `corepack pnpm@10.28.0` 构建桌面前端）
+- **无需 Python**：桌面端本地开发、纯 Rust CLI/MCP 编译与 Windows NSIS 安装包构建均不再依赖 Python 运行时。
 
 ### 1. 本地依赖安装与运行
 ```powershell
-# 1. 安装 Python 核心依赖
-pip install -r requirements.txt
-
-# 2. 安装前端依赖
+# 1. 安装桌面前端依赖
 corepack prepare pnpm@10.28.0 --activate
-corepack pnpm --dir desktop install
+corepack pnpm --dir desktop install --frozen-lockfile
 
-# 3. 启动开发模式（Tauri 桌面热重载）
+# 2. 启动桌面开发模式（Tauri + 原生进程内 Rust 后端热重载）
 corepack pnpm --dir desktop tauri dev
+
+# 3. 编译原生 CLI + MCP 二进制（如已包含 crates/cli）
+cargo build --release --locked -p bilibili_crawler_cli
 ```
 
-### 2. 回归测试
-项目保持着高标准的自动化测试体系：
+### 2. 自动化测试与静态检查
 ```powershell
-# Python 端回归测试 (27 个模块，430+ 项测试)
-python -m unittest discover -s tests -v
+# Rust Workspace 单元测试、集成测试与 Clippy 严格检查
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets -- -D warnings
 
 # 前端类型检查与单元测试
 corepack pnpm --dir desktop typecheck
 node --experimental-strip-types --test desktop\tests\*.test.ts
 
-# Rust 宿主编译检查
-cargo check --manifest-path desktop\src-tauri\Cargo.toml --locked
+# 可选：旧版 Python 包回归测试（仅维护 PyPI 兼容层时需要）
+python -m unittest discover -s tests -v
 ```
 
-### 3. 构建发布安装包
+### 3. 构建纯 Rust Windows 安装包
 ```powershell
-# 调用自动化脚本完成 sidecar 封包与 NSIS 安装程序生成
-powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -Python "path\to\python.exe"
+# 纯 PowerShell + Rust + pnpm 一键构建（零 Python 依赖）
+# 默认同时构建 NSIS 桌面安装包与 bilibili-crawler.exe（可用 -BuildCli:$false 仅构桌面端）
+powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
 ```
-产物将输出至：`desktop\src-tauri\target\release\bundle\nsis\`。
+产物将输出至工作区构建目录 `target\release\bundle\nsis\`，包含：
+- `BilibiliCrawler-Setup-<version>-x64.exe` 与 `.sha256` 校验文件
+- `bilibili-crawler.exe` 与 `.sha256`（构建 CLI 时输出）
+- `installer-payload-manifest.json`（记录体积、哈希并断言 `python_sidecar_bundled: false`）
 
 ---
 
@@ -240,21 +243,19 @@ powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -Python "pa
 
 ```text
 BilibiliCrawler/
-├─ bilibili_crawler/       # 唯一 Python 核心实现与可分发包
-│  ├─ api/                 # B 站 API 封装与会话处理
-│  ├─ crawler/             # 评论与动态分页抓取引擎
-│  ├─ processor/           # LLM 舆论分析、文本处理与词云
-│  ├─ service/             # 核心业务层 (AgentService、任务持久化、凭据管理)
-│  ├─ sidecar.py           # 桌面端 Tauri IPC 管道通信适配器
-│  ├─ mcp_server.py        # MCP 协议 stdio 服务端实现
-│  └─ agent.py             # 命令行 CLI 入口
+├─ Cargo.toml              # 根 Cargo Workspace 与 Release 体积优化配置
+├─ crates/                 # 统一纯 Rust 核心工作区
+│  ├─ core/                # bilibili_crawler_core：HTTP/2+Schannel API、并发爬虫、CSV、RunStore v2、凭据与迁移
+│  ├─ analysis/            # bilibili_crawler_analysis：并发分批 LLM 分析、jieba-rs 分词、SVG 词云与报告
+│  ├─ service/             # bilibili_crawler_service：AgentService 编排、取消保护与 attempt 隔离
+│  └─ cli/                 # bilibili_crawler_cli：统一原生 CLI 与内置 stdio MCP Server (bilibili-crawler)
 ├─ desktop/                # Tauri 2 + React 19 桌面应用源码
-│  ├─ src/                 # 前端界面、组件、图表与状态机
-│  └─ src-tauri/           # Rust 宿主工程与 sidecar 进程管理
+│  ├─ src/                 # 前端界面、组件、零依赖 SVG 词云/二维码与状态机
+│  └─ src-tauri/           # 原生进程内 Rust 后端桥接、Tauri 配置与 NSIS 升级清理钩子
+├─ bilibili_crawler/       # 兼容保留的 PyPI Python 包实现
 ├─ docs/                   # 专项设计文档、MCP 规范与发布记录
-├─ scripts/                # 构建、打包校验与发布自动化脚本
-├─ tests/                  # 自动化回归测试套件
-├─ pyproject.toml          # Python 包规范元数据
+├─ scripts/                # 纯 Rust NSIS 构建脚本与包审计工具
+├─ tests/                  # Python 兼容层回归测试套件
 └─ CHANGELOG.md            # 完整历史版本更新日志
 ```
 
@@ -262,13 +263,18 @@ BilibiliCrawler/
 
 ## 📝 版本更新亮点
 
-### 🌟 v3.9.1 (最新发布)
+### 🚀 Unreleased：统一纯 Rust 架构重构
+- **零 Python 桌面端**：原生进程内 Rust 后端取代 PyInstaller Python sidecar，彻底消除 Python、matplotlib、numpy、Pillow 与 Tcl/Tk 运行时打包负担；安装器升级钩子自动安全清理旧版 `resources/backend` 残留并保护 v3.2.0 历史数据。
+- **原生统一 CLI + MCP**：单文件 `bilibili-crawler` 同时提供命令行工具与内置 stdio MCP Server（`bilibili-crawler mcp`）。
+- **端到端性能与资源瘦身**：并发分批 LLM 分析、HTTP/2 + Windows 原生 TLS（Schannel）、流水线并发评论/回复爬取与内联回复复用、客户端零依赖 SVG 词云与二维码渲染、桌面 PNG 图标压缩 `-97.8%`。
+
+### 🌟 v3.9.1 (已发布基线)
 - **高清词云**：新生成词云由 800 × 440 提升至 3200 × 1760 像素，放大查看更清晰。
 - **复古宝石配色**：默认采用 Prism 冷暖配色，固定随机种子使相同词频的呈现可复现。
 - **桌面布局**：默认窗口调整为 1440 × 960，登录按钮文字保持单行，图标不再被挤压。
 - 详细变更和验证范围见 [发布说明](docs/RELEASE_NOTES_3.9.1.md) 与 [发布记录](docs/RELEASE_3.9.1.md)。
 
-👉 **[点击查阅完整历史更新日志 (v1.0.0 ~ v3.9.1) »](CHANGELOG.md)**
+👉 **[点击查阅完整历史更新日志 (v1.0.0 ~ Unreleased) »](CHANGELOG.md)**
 
 ---
 

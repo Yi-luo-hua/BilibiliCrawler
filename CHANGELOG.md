@@ -4,6 +4,22 @@
 
 ---
 
+## [Unreleased] - 统一 Rust 架构重构（基于 v3.9.1）
+
+### 统一 Rust 核心与零 Python 运行时桌面端
+- **原生进程内 Rust 桌面后端**：桌面客户端由 Tauri 2 进程内异步 Rust 引擎直接驱动，彻底移除 Python sidecar 子进程与 PyInstaller `_internal` 运行时（不再打包 Python、matplotlib、numpy、Pillow 与 Tcl/Tk 依赖），保持全部桌面 RPC 方法与事件契约兼容。
+- **统一 Rust Workspace**：根目录引入 Cargo Workspace，整合 `crates/core`（`bilibili_crawler_core`）、`crates/analysis`（`bilibili_crawler_analysis`）、`crates/service`（`bilibili_crawler_service`）、`crates/cli`（`bilibili_crawler_cli`）与 `desktop/src-tauri`（`bilibilicrawler_desktop`），统一使用根 `Cargo.lock` 与尺寸优化 Release 配置（`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`）。
+- **原生 Rust CLI 与内置 MCP Server**：提供单可执行文件 `bilibili-crawler`，内置命令行子命令（`crawl-comments`、`crawl-and-analyze`、`analyze-run`、`status`、`list-runs`、`doctor`）及原生 stdio JSON-RPC 2.0 MCP 服务（`bilibili-crawler mcp`，完整覆盖 7 个 MCP 工具），无需安装 Python 即可供终端与 AI Agent 直接调用。
+
+### 性能与体积优化
+- **高吞吐并发爬取**：评论抓取采用流水线游标分页、受控并发楼中楼回复拉取与内联回复复用，全链路基于 `reqwest` 复用连接池、HTTP/2 与系统原生 TLS（Windows Schannel）。
+- **并发分批 LLM 舆论分析**：`bilibili_crawler_analysis` 复用单一 HTTP/2 + native-tls 客户端并以受控并发信号量并行执行批次请求，保持确定性批次顺序合并、结构化错误分类、受限重试及协作式取消；内置 `jieba-rs` 中文分词与纯 Rust 矢量 SVG 词云生成。
+- **零依赖客户端矢量渲染与图标瘦身**：桌面端直接基于 `word_counts` 在客户端渲染矢量 SVG 词云（延续 CARTO Prism 配色与可复现布局），原生支持 SVG/PNG 二维码登录展示与矢量报告导出；压缩桌面图标与 PNG 资源（`favicon.png`、`app_logo.png`、`icons/icon.png` 总体积减少 97.8%）。
+
+### 安装器构建链路与平滑升级清理
+- **纯 Rust NSIS 打包脚本**：重写 `scripts/build_installer.ps1`，移除全部 Python 运行时门槛与 `build_backend.ps1` / `check_installer_payload.py` 依赖；使用自包含 PowerShell `System.Net.HttpListener` 本地镜像（保留 NSIS 工具 SHA-256 校验），校验工作区 `Cargo.toml` 版本与无残留 `resources/backend` 配置，输出 `BilibiliCrawler-Setup-<version>-x64.exe`、`.sha256` 校验文件、可选 `bilibili-crawler.exe`（`-BuildCli`）及声明 `python_sidecar_bundled: false` 的纯 PowerShell `installer-payload-manifest.json`。
+- **v3.x 旧版升级清理钩子**：更新 `desktop/src-tauri/installer-hooks.nsh`，在从旧版 Python v3.x 覆盖升级时通过原子重命名探测安全移除遗留的 `$INSTDIR\resources\backend`（含 `sidecar.exe` 与 `_internal`），并在 `$INSTDIR\resources` 为空时一并清理（绝不递归删除其他文件）；严格保留 v3.2.0 未迁移 `analysis-runs` / `analysis-assets` 用户数据保护守卫，确保新 Rust 应用首次启动先完成迁移。
+
 ## v3.9.1 (2026.10.24)
 - 词云在保持原有排版网格的基础上以 4 倍比例渲染，输出由 800 × 440 提升至 3200 × 1760 像素，改善分析结果窗口放大后的清晰度。
 - 默认词云采用 CARTO Prism「复古宝石」11 色配色；颜色分配使用独立固定随机种子，与用户选定的预览一致。

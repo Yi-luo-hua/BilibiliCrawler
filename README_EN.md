@@ -46,31 +46,31 @@ If you encounter any bugs or have feature requests, feel free to open an Issue!
 
 ## ✨ Key Features
 
-- **Deep & Complete Comment Crawling**: Full support for Bilibili videos (BV/AV), dynamic posts, and column articles. Supports recursive pagination for sub-comments (replies), with `max_pages=0` to crawl the entire comment section without limits.
-- **Dynamic Posts & Following Feed**: Crawl dynamic posts from any user space via UID, or log in via Bilibili App QR code to fetch your personal following feed.
-- **LLM Sentiment & Deep Public Opinion Analysis**: Integrates with OpenAI-compatible LLMs (custom Base URL, Model name, and API Key). Supports sample aggregation and full-batch analysis, generating sentiment breakdown, topic rankings, sociological/psychological perspectives, and user-defined custom analysis angles.
-- **Interactive Visualizations**: Donut charts for sentiment, bar charts for topic rankings, heatmaps for geographic distribution (China and overseas), timeline activity trends, user level distribution, and Python word clouds.
-- **Modern Desktop Experience**: Crafted with **Tauri 2 + React 19 + TypeScript + TailwindCSS**, offering native performance, light/dark themes, frosted-glass acrylic styling, and custom local wallpapers with blur/opacity tuning.
-- **Native MCP (Model Context Protocol) Support**: Available on PyPI (`bilibili-crawler[mcp]`). AI Agents (Claude Desktop, Cursor, Antigravity, Cline, etc.) can directly invoke tools via stdio without launching the desktop UI.
-- **Security-First Architecture**: LLM keys are held in memory only—never written to disk or logs. Crawled comments are wrapped in `<untrusted-data>` tags to prevent prompt injection. CSV exports include Excel formula injection protection.
+- **Unified Pure-Rust Native Architecture**: The desktop app runs on **Tauri 2 + an in-process async Rust backend + React 19 + TypeScript + TailwindCSS**, completely eliminating the Python sidecar subprocess and PyInstaller runtime (zero Python, matplotlib, numpy, Pillow, or Tcl/Tk packaging bloat), alongside a single-binary native `bilibili-crawler` CLI and built-in MCP server.
+- **High-Throughput Pipelined Comment Crawling**: Full support for Bilibili videos (BV/AV), dynamic posts, and column articles with pipelined cursor pagination, bounded concurrent sub-reply workers, inline reply reuse, HTTP/2, and Windows native TLS (Schannel). Set `max_pages=0` to crawl the entire comment section without limits.
+- **Dynamic Posts & Following Feed**: Crawl dynamic posts from any user space via UID, or log in via Bilibili App QR code (zero-dependency SVG QR rendering) to fetch your personal following feed.
+- **Concurrent Batched LLM Sentiment & Opinion Analysis**: Integrates with OpenAI-compatible LLMs (custom Base URL, Model name, and API Key) using a shared HTTP/2 + native TLS client and bounded concurrent batch execution for faster sample aggregation and full-batch analysis, generating sentiment breakdowns, topic rankings, sociological/psychological perspectives, and custom prompt angles.
+- **Zero-Dependency Vector Visualizations**: Interactive sentiment donut charts, topic ranking bar charts, regional China/overseas heatmaps, timeline trends, user level distributions, and zero-dependency client-side SVG word clouds directly from `word_counts` (with compressed desktop PNG icons reduced by 97.8%).
+- **Built-In Native MCP (Model Context Protocol) Server**: Run `bilibili-crawler mcp` from the single native Rust binary to expose a stdio JSON-RPC 2.0 MCP server with zero Python runtime required (while keeping the optional PyPI package available). AI Agents (Claude Desktop, Cursor, Antigravity, Cline, etc.) can invoke all 7 crawling and analysis tools directly.
+- **Security-First Architecture**: LLM keys are held in memory only and scrubbed from reports and logs. Crawled comments are wrapped in `<untrusted-data>` tags to defend against prompt injection. CSV exports include Excel formula injection protection.
 
 ---
 
 ## ⚖️ Usage Modes & Feature Matrix
 
-BilibiliCrawler provides two usage options: a desktop GUI and a headless CLI / MCP server:
+BilibiliCrawler provides a native desktop GUI and a unified headless CLI / MCP server:
 
 | Feature / Capability | Desktop GUI | CLI | MCP Server (AI Agent) |
 | :--- | :---: | :---: | :---: |
 | **Video / Dynamic / Article Comment Crawling** | ✅ (Full + Nested Replies) | ✅ | ✅ |
 | **User Space & Following Feed Dynamics** | ✅ (Includes QR Code Login) | ❌ | ❌ |
 | **IP Location Parsing** | ✅ (Requires QR Login) | ✅ (Configure `BILIBILI_COOKIE`) | ✅ (Configure `BILIBILI_COOKIE`) |
-| **LLM Sentiment Analysis** | ✅ (Sample / Full batch) | ✅ | ✅ |
+| **LLM Sentiment Analysis** | ✅ (Concurrent Sample / Full) | ✅ | ✅ |
 | **Custom Analysis Angles (Prompt)** | ✅ | ✅ | ✅ |
 | **Interactive Visual Charts** | ✅ (Recharts + Maps) | ❌ | ❌ |
-| **Word Cloud Generation (PNG)** | ✅ (Built-in) | ✅ (Requires `[analysis]` extra) | ✅ (Requires `[analysis]` extra) |
+| **Vector Word Cloud Generation (SVG)** | ✅ (Client-side zero-dep SVG) | ✅ (Built-in pure-Rust SVG) | ✅ (Built-in pure-Rust SVG) |
 | **Report Export Formats** | CSV / Markdown / JSON | CSV / Markdown / JSON | Structured ToolResult / Relative file paths |
-| **Runtime Environment** | Windows 10/11 x64<br>(**No Python required**) | Python 3.10+ | Python 3.10+ |
+| **Runtime Environment** | Windows 10/11 x64<br>(**Pure Rust, No Python**) | Native `bilibili-crawler` binary (**No Python**)<br>or optional Python 3.10+ (PyPI) | Native `bilibili-crawler mcp` (**No Python**)<br>or optional Python 3.10+ (PyPI) |
 
 ---
 
@@ -79,7 +79,7 @@ BilibiliCrawler provides two usage options: a desktop GUI and a headless CLI / M
 ### Option 1: Desktop Application (Recommended for general users, No Python needed)
 
 1. Go to [GitHub Releases](https://github.com/Yi-luo-hua/BilibiliCrawler/releases) and download the latest Windows installer (e.g. `BilibiliCrawler-Setup-3.9.1-x64.exe`).
-2. Double-click to install and launch from the Start menu or desktop shortcut. **No Python, Node.js, or runtime libraries required**.
+2. Double-click to install and launch from the Start menu or desktop shortcut. **Powered by an in-process Rust backend—no Python, Node.js, or runtime libraries required**. Upgrading in place from legacy Python v3.x builds automatically cleans up obsolete `resources/backend` sidecar files while preserving historical user data.
 3. Interface Preview:
 
 <div align="center">
@@ -91,16 +91,15 @@ BilibiliCrawler provides two usage options: a desktop GUI and a headless CLI / M
 
 ### Option 2: MCP Protocol Integration (Recommended for AI Agents)
 
-Published on PyPI, BilibiliCrawler can be integrated into any MCP-compatible agent in seconds:
+Use the standalone native Rust `bilibili-crawler` binary (`mcp` subcommand) with zero Python setup:
 
-#### 1. Installation & Environment
+#### 1. Build or Download the Native Binary
 ```powershell
-# Create a dedicated virtual environment
-python -m venv .venv-agent
-.venv-agent\Scripts\pip install "bilibili-crawler[mcp]"
+# Build the unified CLI + MCP binary from source (or download bilibili-crawler.exe from Releases)
+cargo build --release --locked -p bilibili_crawler_cli
 
-# Verify installation
-.venv-agent\Scripts\bilibili-crawler doctor
+# Verify local environment and credential discovery (strictly read-only)
+.\target\release\bilibili-crawler.exe doctor
 ```
 
 #### 2. Configure MCP Host
@@ -110,14 +109,13 @@ Add the following to your MCP client configuration (e.g., Claude Desktop's `clau
 {
   "mcpServers": {
     "bilibili-crawler": {
-      "command": "C:/path/to/.venv-agent/Scripts/bilibili-crawler-mcp.exe",
-      "args": [],
+      "command": "C:/path/to/bilibili-crawler.exe",
+      "args": ["mcp"],
       "env": {
         "BILIBILI_LLM_BASE_URL": "https://api.openai.com/v1",
         "BILIBILI_LLM_MODEL": "gpt-4o-mini",
         "BILIBILI_LLM_API_KEY": "sk-...",
-        "BILIBILI_COOKIE": "SESSDATA=<your_sessdata>; bili_jct=<your_jct>",
-        "PYTHONIOENCODING": "utf-8"
+        "BILIBILI_COOKIE": "SESSDATA=<your_sessdata>; bili_jct=<your_jct>"
       }
     }
   }
@@ -127,7 +125,8 @@ Add the following to your MCP client configuration (e.g., Claude Desktop's `clau
 > **Notes**:
 > - **LLM Credentials**: Only required for analysis tools. If you have already configured LLM credentials in the desktop app, the MCP server will automatically discover and reuse them—no need to enter plaintext keys in the JSON config.
 > - **BILIBILI_COOKIE**: Optional. Enables Bilibili to return comment IP locations. If omitted, comments are crawled anonymously (IP locations remain empty).
-> - For tool specifications (`crawl_and_analyze`, `get_task_status`, `stop_task`, etc.), see [docs/MCP.md](docs/MCP.md).
+> - **Optional PyPI Distribution**: Users who prefer Python can still install via `pip install "bilibili-crawler[mcp]"` and invoke `bilibili-crawler-mcp`.
+> - For full tool specifications (`crawl_and_analyze`, `crawl_comments`, `analyze_run`, `get_task_status`, `stop_task`, `list_runs`, `delete_run`), see [docs/MCP.md](docs/MCP.md).
 
 ---
 
@@ -196,41 +195,47 @@ Each crawl or analysis generates an isolated run directory containing `manifest.
 
 ### Requirements
 - **OS**: Windows 10/11 x64
-- **Node.js**: 20+ (`pnpm 10.28.0+` recommended)
-- **Python**: 3.10+ (Official release installer built with CPython 3.13.15 x64)
-- **Rust**: Stable MSVC toolchain
+- **Rust**: Stable MSVC toolchain (unified backend, CLI, MCP server, and desktop host)
+- **Node.js**: 20+ (with `corepack pnpm@10.28.0` for the desktop frontend)
+- **Zero Python Required**: Local desktop development, native CLI/MCP compilation, and Windows NSIS installer packaging require no Python installation.
 
 ### 1. Install & Run Locally
 ```powershell
-# 1. Install Python core dependencies
-pip install -r requirements.txt
-
-# 2. Install desktop frontend dependencies
+# 1. Install desktop frontend dependencies
 corepack prepare pnpm@10.28.0 --activate
-corepack pnpm --dir desktop install
+corepack pnpm --dir desktop install --frozen-lockfile
 
-# 3. Start development server (Tauri with Hot Reloading)
+# 2. Start development server (Tauri + in-process Rust backend with Hot Reloading)
 corepack pnpm --dir desktop tauri dev
+
+# 3. Build native CLI + MCP binary (when crates/cli is present)
+cargo build --release --locked -p bilibili_crawler_cli
 ```
 
-### 2. Automated Regression Tests
+### 2. Automated Tests & Lints
 ```powershell
-# Python regression suite (27 modules, 430+ tests)
-python -m unittest discover -s tests -v
+# Rust workspace unit/integration tests and Clippy checks
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets -- -D warnings
 
 # Frontend typecheck & unit tests
 corepack pnpm --dir desktop typecheck
 node --experimental-strip-types --test desktop\tests\*.test.ts
 
-# Rust host compilation check
-cargo check --manifest-path desktop\src-tauri\Cargo.toml --locked
+# Optional: legacy Python package regression suite (for PyPI compatibility layer)
+python -m unittest discover -s tests -v
 ```
 
-### 3. Build Windows Installer
+### 3. Build Pure-Rust Windows Installer
 ```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -Python "path\to\python.exe"
+# Self-contained PowerShell + Rust + pnpm build (zero Python required)
+# Builds both the NSIS desktop installer and bilibili-crawler.exe by default (pass -BuildCli:$false for desktop only)
+powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1
 ```
-The output will be placed in: `desktop\src-tauri\target\release\bundle\nsis\`.
+Release outputs are placed in the workspace target directory `target\release\bundle\nsis\`:
+- `BilibiliCrawler-Setup-<version>-x64.exe` and `.sha256`
+- `bilibili-crawler.exe` and `.sha256` (when CLI build is enabled)
+- `installer-payload-manifest.json` (recording sizes, SHA-256 hashes, and asserting `python_sidecar_bundled: false`)
 
 ---
 
@@ -238,21 +243,19 @@ The output will be placed in: `desktop\src-tauri\target\release\bundle\nsis\`.
 
 ```text
 BilibiliCrawler/
-├─ bilibili_crawler/       # Python core implementation & distributable package
-│  ├─ api/                 # Bilibili API endpoints & session handling
-│  ├─ crawler/             # Comment & dynamic post crawler engines
-│  ├─ processor/           # LLM analysis, text processing & word clouds
-│  ├─ service/             # Headless business layer (AgentService, run storage, credentials)
-│  ├─ sidecar.py           # Desktop Tauri IPC adapter
-│  ├─ mcp_server.py        # MCP stdio server implementation
-│  └─ agent.py             # CLI command entry point
+├─ Cargo.toml              # Root Cargo workspace & size-optimized release profile
+├─ crates/                 # Unified pure-Rust workspace crates
+│  ├─ core/                # bilibili_crawler_core: HTTP/2+Schannel API, pipelined crawlers, CSV, RunStore v2, credentials & migration
+│  ├─ analysis/            # bilibili_crawler_analysis: concurrent batched LLM analysis, jieba-rs, SVG word clouds & reports
+│  ├─ service/             # bilibili_crawler_service: AgentService orchestration, cancellation & schema v2 attempt isolation
+│  └─ cli/                 # bilibili_crawler_cli: unified native CLI & built-in stdio MCP server (bilibili-crawler)
 ├─ desktop/                # Tauri 2 + React 19 desktop application
-│  ├─ src/                 # React UI, components, charts & state machines
-│  └─ src-tauri/           # Rust host application & sidecar process manager
+│  ├─ src/                 # React UI, components, zero-dep SVG word cloud/QR & state machines
+│  └─ src-tauri/           # In-process Rust desktop backend bridge, Tauri config & NSIS upgrade cleanup hooks
+├─ bilibili_crawler/       # Optional legacy Python package for PyPI compatibility
 ├─ docs/                   # Technical specs, MCP documentation & release notes
-├─ scripts/                # Packaging, verification & build automation scripts
-├─ tests/                  # Automated test suite
-├─ pyproject.toml          # Python package metadata
+├─ scripts/                # Pure-Rust NSIS build script & package audit tooling
+├─ tests/                  # Python compatibility regression test suite
 └─ CHANGELOG.md            # Comprehensive release changelog
 ```
 
@@ -260,13 +263,18 @@ BilibiliCrawler/
 
 ## 📝 Release Highlights
 
-### 🌟 v3.9.1 (Latest Release)
+### 🚀 Unreleased: Unified Pure-Rust Architecture
+- **Zero-Python Desktop Backend**: Native in-process async Rust backend replaces the PyInstaller Python sidecar, eliminating bundled Python, matplotlib, numpy, Pillow, and Tcl/Tk runtime bloat; NSIS pre-install hooks safely clean legacy `resources/backend` residue on upgrade from v3.x while preserving the v3.2.0 unmigrated user-data guard.
+- **Unified Native CLI + MCP Server**: Single `bilibili-crawler` executable providing both CLI commands and a built-in stdio JSON-RPC 2.0 MCP server (`bilibili-crawler mcp`).
+- **End-to-End Performance & Asset Optimization**: Concurrent batched LLM analysis, HTTP/2 + Windows native TLS (Schannel), pipelined comment/reply crawling with inline reply reuse, zero-dependency client-side SVG word cloud and QR rendering, and compressed desktop PNG icons (-97.8% total PNG size).
+
+### 🌟 v3.9.1 (Published Baseline)
 - **Sharper Word Clouds**: Newly generated images increase from 800 × 440 to 3200 × 1760 pixels for clearer enlarged views.
 - **Prism Colors**: A warm-and-cool categorical palette replaces the previous gradient, with fixed random seeds for reproducible rendering.
 - **Desktop Layout**: The default window is now 1440 × 960. Login labels stay on one line and their icons retain their width.
 - See the [release notes](docs/RELEASE_NOTES_3.9.1.md) and [release record](docs/RELEASE_3.9.1.md) for changes and validation scope.
 
-👉 **[View Full Historical Changelog (v1.0.0 ~ v3.9.1) »](CHANGELOG.md)**
+👉 **[View Full Historical Changelog (v1.0.0 ~ Unreleased) »](CHANGELOG.md)**
 
 ---
 
