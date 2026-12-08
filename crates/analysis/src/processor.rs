@@ -401,6 +401,16 @@ impl LlmAnalysisProcessor {
 
         check_cancelled(&cancel_token)?;
 
+        // When a later batch fails with a provider error while an earlier batch is still
+        // in flight, sibling_abort cancels the earlier batch; surface the earliest real
+        // (non-cancelled) provider error instead of reporting sibling cancellation.
+        if let Some(first_real_err) = ordered.iter().find_map(|slot| match slot {
+            Some(Err(err)) if !err.is_cancelled() => Some(err.clone()),
+            _ => None,
+        }) {
+            return Err(first_real_err);
+        }
+
         let mut batch_results: Vec<Map<String, Value>> = Vec::with_capacity(batch_count);
         for slot in ordered {
             match slot {

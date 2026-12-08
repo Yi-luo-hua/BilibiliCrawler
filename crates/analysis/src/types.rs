@@ -619,6 +619,7 @@ impl AnalysisResult {
         let mut value = serde_json::to_value(self).unwrap_or(Value::Null);
         if let Some(obj) = value.as_object_mut() {
             obj.insert("report_markdown".to_string(), Value::String(String::new()));
+            obj.remove("warnings");
             if let Some(meta) = obj.get_mut("meta").and_then(Value::as_object_mut) {
                 meta.remove("schema_version");
                 meta.remove("elapsed_seconds");

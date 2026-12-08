@@ -1801,6 +1801,7 @@ fn display_json_projection_and_secret_debug_redaction() {
     let mut result = AnalysisResult {
         summary: "完整总结".to_string(),
         report_markdown: "# 很长的报告".to_string(),
+        warnings: vec![NO_LOCATION_WARNING.to_string()],
         meta: AnalysisMeta {
             schema_version: 1,
             elapsed_seconds: 2.3,
@@ -1810,9 +1811,10 @@ fn display_json_projection_and_secret_debug_redaction() {
         ..Default::default()
     };
 
-    // Without custom modules, `custom_results` is omitted from display projection.
+    // Without custom modules, `custom_results` and `warnings` are omitted from display projection.
     let display_empty = result.to_display_json();
     assert_eq!(display_empty["report_markdown"], "");
+    assert!(display_empty.get("warnings").is_none());
     assert!(display_empty["meta"].get("schema_version").is_none());
     assert!(display_empty["meta"].get("elapsed_seconds").is_none());
     assert!(display_empty.get("custom_results").is_none());
@@ -1825,6 +1827,7 @@ fn display_json_projection_and_secret_debug_redaction() {
         .custom_results
         .insert("bad_key".to_string(), "不应出现".to_string());
     let display_with_custom = result.to_display_json();
+    assert!(display_with_custom.get("warnings").is_none());
     assert_eq!(
         display_with_custom["custom_results"],
         json!({"custom_a1b2c3": "扩散观察"})
@@ -2014,4 +2017,69 @@ async fn slow_http_refreshes_heartbeat_at_fixed_stage_percent_and_rejects_bad_he
         .unwrap_err();
     assert_eq!(bad_err.code(), ErrorCode::LLM_REQUEST_INVALID);
     assert_eq!(server.recorded().len(), 1);
+}
+
+#[tokio::test]
+async fn later_batch_provider_error_is_not_masked_by_earlier_batch_sibling_abort() {
+    // Batch 1 blocks while Batch 2 immediately fails with 401 LLM_AUTH.
+    // Batch 2 triggers sibling_abort which cancels Batch 1, yet analyze() must
+    // surface LLM_AUTH (not CANCELLED) promptly.
+    let server = MockServer::start(Arc::new(|req, _idx| {
+        let body = req.json_body();
+        let user_content = body["messages"][1]["content"].as_str().unwrap_or("");
+        if user_content.contains("batch-one-marker") {
+            MockResponse::ok_chat_content(r#"{"summary":"slow batch 1"}"#).with_delay(3000)
+        } else {
+            MockResponse::status_json(401, error_body("", None), vec![])
+        }
+    }))
+    .await;
+
+    let mut comments = Vec::new();
+    for i in 0..5 {
+        comments.push(make_comment(
+            i + 1,
+            &format!("batch-one-marker 评论 {i}"),
+            1,
+            "上海",
+            json!(4),
+        ));
+    }
+    for i in 5..10 {
+        comments.push(make_comment(
+            i + 1,
+            &format!("batch-two-marker 评论 {i}"),
+            1,
+            "广东",
+            json!(4),
+        ));
+    }
+
+    let params = AnalysisParams {
+        source: Some("comments".to_string()),
+        strategy: Some("full".to_string()),
+        batch_size: Some(5),
+        max_concurrency: Some(2),
+        chart_keys: Some(vec!["topic_ranking".to_string()]),
+        llm_config: LlmConfig {
+            api_key: TEST_KEY.to_string(),
+            base_url: server.base_url.clone(),
+            model: "test-model".to_string(),
+        },
+        ..Default::default()
+    };
+
+    let started = Instant::now();
+    let err = LlmAnalysisProcessor::new()
+        .analyze(&comments, &[], &params, None, None)
+        .await
+        .expect_err("batch 2 401 should fail the analysis");
+    let elapsed = started.elapsed();
+
+    assert_eq!(err.code(), ErrorCode::LLM_AUTH);
+    assert!(!err.is_cancelled(), "provider error must not look like user cancellation");
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "sibling abort should stop blocked batch 1 promptly, took {elapsed:?}"
+    );
 }
