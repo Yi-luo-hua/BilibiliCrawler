@@ -290,6 +290,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "bilibili_crawler_cli"
+version = "3.9.1"
+dependencies = [
+ "bilibili_crawler_analysis",
+ "bilibili_crawler_core",
+ "bilibili_crawler_service",
+ "chrono",
+ "log",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "url",
+]
+
+[[package]]
 name = "bilibili_crawler_core"
 version = "0.1.0"
 dependencies = [

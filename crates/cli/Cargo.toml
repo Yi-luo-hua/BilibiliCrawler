@@ -26,7 +26,3 @@ url = "2"
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["full"] }
-
-# Standalone Wave 2 workspace marker so `cargo test --manifest-path crates/cli/Cargo.toml`
-# runs cleanly before integrator adds `"crates/cli"` to root `Cargo.toml`.
-[workspace]
