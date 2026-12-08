@@ -1,0 +1,32 @@
+[package]
+name = "bilibili_crawler_cli"
+version = "3.9.1"
+edition = "2021"
+description = "Unified native Rust CLI and stdio MCP JSON-RPC 2.0 server for BilibiliCrawler."
+
+[lib]
+name = "bilibili_crawler_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bilibili-crawler"
+path = "src/main.rs"
+
+[dependencies]
+bilibili_crawler_core = { path = "../core" }
+bilibili_crawler_analysis = { path = "../analysis" }
+bilibili_crawler_service = { path = "../service" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["io-std", "io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+
+# Standalone Wave 2 workspace marker so `cargo test --manifest-path crates/cli/Cargo.toml`
+# runs cleanly before integrator adds `"crates/cli"` to root `Cargo.toml`.
+[workspace]
