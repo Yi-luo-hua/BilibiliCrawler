@@ -1,6 +1,6 @@
 [package]
 name = "bilibili_crawler_service"
-version = "3.9.1"
+version = "4.0.0"
 edition = "2021"
 description = "Stateful AgentService orchestration, task lifecycle, cancellation, and RunStore schema v2 attempt isolation for BilibiliCrawler."
 

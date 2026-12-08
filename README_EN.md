@@ -50,7 +50,7 @@ If you encounter any bugs or have feature requests, feel free to open an Issue!
 - **High-Throughput Pipelined Comment Crawling**: Full support for Bilibili videos (BV/AV), dynamic posts, and column articles with pipelined cursor pagination, bounded concurrent sub-reply workers, inline reply reuse, HTTP/2, and Windows native TLS (Schannel). Set `max_pages=0` to crawl the entire comment section without limits.
 - **Dynamic Posts & Following Feed**: Crawl dynamic posts from any user space via UID, or log in via Bilibili App QR code (zero-dependency SVG QR rendering) to fetch your personal following feed.
 - **Concurrent Batched LLM Sentiment & Opinion Analysis**: Integrates with OpenAI-compatible LLMs (custom Base URL, Model name, and API Key) using a shared HTTP/2 + native TLS client and bounded concurrent batch execution for faster sample aggregation and full-batch analysis, generating sentiment breakdowns, topic rankings, sociological/psychological perspectives, and custom prompt angles.
-- **Zero-Dependency Vector Visualizations**: Interactive sentiment donut charts, topic ranking bar charts, regional China/overseas heatmaps, timeline trends, user level distributions, and zero-dependency client-side SVG word clouds directly from `word_counts` (with compressed desktop PNG icons reduced by 97.8%).
+- **Native GDI HiDPI Word Clouds & Visualizations**: Interactive sentiment donut charts, topic ranking bar charts, regional China/overseas heatmaps, timeline trends, user level distributions, and a native Windows GDI (`GetGlyphOutlineW` + integral-image pixel collision) HiDPI PNG word cloud renderer with `light` (SimHei / CARTO Prism 11), `dark` (DengXian / Dark Neon 10), and `auto` themes plus instant in-place re-render without re-running the LLM (with SVG fallback) and desktop PNG icons reduced by 97.8%.
 - **Built-In Native MCP (Model Context Protocol) Server**: Run `bilibili-crawler mcp` from the single native Rust binary to expose a stdio JSON-RPC 2.0 MCP server with zero Python runtime required. AI Agents (Claude Desktop, Cursor, Antigravity, Cline, etc.) can invoke all 7 crawling and analysis tools directly.
 - **Security-First Architecture**: LLM keys are held in memory only and scrubbed from reports and logs. Crawled comments are wrapped in `<untrusted-data>` tags to defend against prompt injection. CSV exports include Excel formula injection protection.
 
@@ -68,7 +68,7 @@ BilibiliCrawler provides a native desktop GUI and a unified headless CLI / MCP s
 | **LLM Sentiment Analysis** | ✅ (Concurrent Sample / Full) | ✅ | ✅ |
 | **Custom Analysis Angles (Prompt)** | ✅ | ✅ | ✅ |
 | **Interactive Visual Charts** | ✅ (Recharts + Maps) | ❌ | ❌ |
-| **Vector Word Cloud Generation (SVG)** | ✅ (Client-side zero-dep SVG) | ✅ (Built-in pure-Rust SVG) | ✅ (Built-in pure-Rust SVG) |
+| **HiDPI Word Cloud Generation (PNG / SVG)** | ✅ (Native GDI PNG light/dark + in-place re-render / SVG fallback) | ✅ (Native GDI PNG / SVG) | ✅ (Native GDI PNG / SVG) |
 | **Report Export Formats** | CSV / Markdown / JSON | CSV / Markdown / JSON | Structured ToolResult / Relative file paths |
 | **Runtime Environment** | Windows 10/11 x64<br>(**Pure Rust, No Python**) | Native `bilibili-crawler` binary (**No Python**) | Native `bilibili-crawler mcp` (**No Python**) |
 
@@ -78,7 +78,7 @@ BilibiliCrawler provides a native desktop GUI and a unified headless CLI / MCP s
 
 ### Option 1: Desktop Application (Recommended for general users, No Python needed)
 
-1. Go to [GitHub Releases](https://github.com/Yi-luo-hua/BilibiliCrawler/releases) and download the latest Windows installer (e.g. `BilibiliCrawler-Setup-3.9.1-x64.exe`).
+1. Go to [GitHub Releases](https://github.com/Yi-luo-hua/BilibiliCrawler/releases) and download the latest Windows installer (e.g. `BilibiliCrawler-Setup-4.0.0-x64.exe`).
 2. Double-click to install and launch from the Start menu or desktop shortcut. **Powered by an in-process Rust backend—no Python, Node.js, or runtime libraries required**. Upgrading in place from legacy Python v3.x builds automatically cleans up obsolete `resources/backend` sidecar files while preserving historical user data.
 3. Interface Preview:
 
@@ -171,7 +171,7 @@ bilibili-crawler analyze-run "20260928-120000-video-BV1GJ411x7h7" `
 - **Export Reports**: One-click export to Markdown (with origin metadata and embedded word clouds) or JSON.
 
 ### 4. UI Customization
-- Supports Light and Dark modes.
+- Supports Light and Dark interface modes, plus an independent Settings dropdown for word cloud themes (`auto`, `light`, or `dark`) with instant in-place re-rendering of existing results without re-running the LLM.
 - Choose any local image as your window wallpaper with customizable opacity and acrylic blur strength.
 
 ---
@@ -242,7 +242,7 @@ BilibiliCrawler/
 ├─ Cargo.toml              # Root Cargo workspace & size-optimized release profile
 ├─ crates/                 # Unified pure-Rust workspace crates
 │  ├─ core/                # bilibili_crawler_core: HTTP/2+Schannel API, pipelined crawlers, CSV, RunStore v2, credentials & migration
-│  ├─ analysis/            # bilibili_crawler_analysis: concurrent batched LLM analysis, jieba-rs, SVG word clouds & reports
+│  ├─ analysis/            # bilibili_crawler_analysis: concurrent batched LLM analysis, jieba-rs, native GDI PNG / SVG word clouds & reports
 │  ├─ service/             # bilibili_crawler_service: AgentService orchestration, cancellation & schema v2 attempt isolation
 │  └─ cli/                 # bilibili_crawler_cli: unified native CLI & built-in stdio MCP server (bilibili-crawler)
 ├─ desktop/                # Tauri 2 + React 19 desktop application
@@ -257,18 +257,20 @@ BilibiliCrawler/
 
 ## 📝 Release Highlights
 
-### 🚀 Unreleased: Unified Pure-Rust Architecture
-- **Zero-Python Desktop Backend**: Native in-process async Rust backend replaces the PyInstaller Python sidecar, eliminating bundled Python, matplotlib, numpy, Pillow, and Tcl/Tk runtime bloat; NSIS pre-install hooks safely clean legacy `resources/backend` residue on upgrade from v3.x while preserving the v3.2.0 unmigrated user-data guard.
-- **Unified Native CLI + MCP Server**: Single `bilibili-crawler` executable providing both CLI commands and a built-in stdio JSON-RPC 2.0 MCP server (`bilibili-crawler mcp`).
-- **End-to-End Performance & Asset Optimization**: Concurrent batched LLM analysis, HTTP/2 + Windows native TLS (Schannel), pipelined comment/reply crawling with inline reply reuse, zero-dependency client-side SVG word cloud and QR rendering, and compressed desktop PNG icons (-97.8% total PNG size).
+### 🚀 v4.0.0: Unified Pure-Rust Architecture & Native GDI Word Clouds
+- **Zero-Python Desktop & Unified 5-Crate Workspace**: In-process async Rust backend replaces the PyInstaller Python sidecar and removes all legacy Python source, tests, and packaging; NSIS pre-install hooks safely clean legacy `resources/backend` residue on upgrade from v3.x while preserving the v3.2.0 unmigrated user-data guard.
+- **Native Windows GDI Word Clouds & In-Place Re-Render**: High-DPI PNG word cloud renderer (`GetGlyphOutlineW` + integral-image collision + `png 0.17`) supporting `light` / `dark` / `auto` themes in Settings and instant in-place re-render without re-running the LLM.
+- **Unified Native CLI + MCP Server**: Single `bilibili-crawler` executable providing both CLI commands and a built-in stdio JSON-RPC 2.0 MCP server (`bilibili-crawler mcp`, 7 tools).
+- **End-to-End Performance & Asset Optimization**: Concurrent batched LLM analysis, HTTP/2 + Windows native TLS (Schannel), pipelined comment/reply crawling with inline reply reuse, and compressed desktop PNG icons (-97.8% total PNG size).
+- See the [release notes](docs/RELEASE_NOTES_4.0.0.md) and [release record](docs/RELEASE_4.0.0.md) for details and verification.
 
-### 🌟 v3.9.1 (Published Baseline)
+### 🌟 v3.9.1 (Legacy Python Hybrid Baseline)
 - **Sharper Word Clouds**: Newly generated images increase from 800 × 440 to 3200 × 1760 pixels for clearer enlarged views.
 - **Prism Colors**: A warm-and-cool categorical palette replaces the previous gradient, with fixed random seeds for reproducible rendering.
 - **Desktop Layout**: The default window is now 1440 × 960. Login labels stay on one line and their icons retain their width.
 - See the [release notes](docs/RELEASE_NOTES_3.9.1.md) and [release record](docs/RELEASE_3.9.1.md) for changes and validation scope.
 
-👉 **[View Full Historical Changelog (v1.0.0 ~ Unreleased) »](CHANGELOG.md)**
+👉 **[View Full Historical Changelog (v1.0.0 ~ v4.0.0) »](CHANGELOG.md)**
 
 ---
 

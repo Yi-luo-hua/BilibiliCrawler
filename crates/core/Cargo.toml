@@ -1,6 +1,6 @@
 [package]
 name = "bilibili_crawler_core"
-version = "0.1.0"
+version = "4.0.0"
 edition = "2021"
 description = "Core Bilibili crawler, API client, exporter, credentials/paths, models, and atomic RunStore"
 

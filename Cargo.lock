@@ -274,7 +274,7 @@ checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
 name = "bilibili_crawler_analysis"
-version = "3.9.1"
+version = "4.0.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -292,7 +292,7 @@ dependencies = [
 
 [[package]]
 name = "bilibili_crawler_cli"
-version = "3.9.1"
+version = "4.0.0"
 dependencies = [
  "bilibili_crawler_analysis",
  "bilibili_crawler_core",
@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "bilibili_crawler_core"
-version = "0.1.0"
+version = "4.0.0"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -328,7 +328,7 @@ dependencies = [
 
 [[package]]
 name = "bilibili_crawler_service"
-version = "3.9.1"
+version = "4.0.0"
 dependencies = [
  "base64 0.22.1",
  "bilibili_crawler_analysis",
@@ -343,7 +343,7 @@ dependencies = [
 
 [[package]]
 name = "bilibilicrawler_desktop"
-version = "3.9.1"
+version = "4.0.0"
 dependencies = [
  "base64 0.22.1",
  "bilibili_crawler_analysis",

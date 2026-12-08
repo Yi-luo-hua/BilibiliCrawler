@@ -369,7 +369,7 @@ async fn cli_version_help_and_usage_exit_codes() {
     assert_eq!(ver.status.code(), Some(0));
     assert_eq!(
         String::from_utf8(ver.stdout).unwrap().trim(),
-        "bilibili-crawler 3.9.1"
+        "bilibili-crawler 4.0.0"
     );
 
     for help_args in [
@@ -453,7 +453,7 @@ async fn cli_doctor_offline_read_only_and_mock_provider_checks() {
 
     let payload: Value = serde_json::from_str(&stdout_raw).unwrap();
     assert_eq!(payload["ok"], json!(true));
-    assert_eq!(payload["version"], json!("3.9.1"));
+    assert_eq!(payload["version"], json!("4.0.0"));
     assert_eq!(payload["profile"]["model"], json!("中文模型"));
     assert_eq!(payload["profile"]["base_url"], json!("https://provider.invalid/v1"));
     assert_eq!(payload["profile"]["credential_source"], json!("explicit_file"));
@@ -461,7 +461,7 @@ async fn cli_doctor_offline_read_only_and_mock_provider_checks() {
     assert_eq!(payload["provider"], json!({"checked": false}));
     assert_eq!(payload["runs"]["check"], json!("permissions_only"));
     assert_eq!(payload["mcp"]["installed"], json!(true));
-    assert_eq!(payload["mcp"]["version"], json!("3.9.1"));
+    assert_eq!(payload["mcp"]["version"], json!("4.0.0"));
     assert_eq!(payload["bilibili_login"]["configured"], json!(false));
 
     // 2b. Invalid timeout values rejected without hitting network.
@@ -804,7 +804,7 @@ async fn mcp_subprocess_handshake_and_tools_list_never_creates_runs_dir() {
     let init = recv_rpc_until_id(&mut lines, &json!(1), &mut notes).await;
     assert_eq!(init["result"]["protocolVersion"], json!("2025-06-18"));
     assert_eq!(init["result"]["serverInfo"]["name"], json!("bilibili-crawler"));
-    assert_eq!(init["result"]["serverInfo"]["version"], json!("3.9.1"));
+    assert_eq!(init["result"]["serverInfo"]["version"], json!("4.0.0"));
     assert!(init["result"]["capabilities"]["tools"].is_object());
     assert!(init["result"]["instructions"]
         .as_str()

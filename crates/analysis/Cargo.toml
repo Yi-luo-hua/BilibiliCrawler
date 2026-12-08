@@ -1,6 +1,6 @@
 [package]
 name = "bilibili_crawler_analysis"
-version = "3.9.1"
+version = "4.0.0"
 edition = "2021"
 description = "Concurrent Rust LLM opinion analysis, Chinese segmentation, aggregation, SVG word cloud, Markdown reports, and diagnostics for BilibiliCrawler."
 

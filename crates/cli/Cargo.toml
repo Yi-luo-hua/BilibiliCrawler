@@ -1,6 +1,6 @@
 [package]
 name = "bilibili_crawler_cli"
-version = "3.9.1"
+version = "4.0.0"
 edition = "2021"
 description = "Unified native Rust CLI and stdio MCP JSON-RPC 2.0 server for BilibiliCrawler."
 

@@ -50,7 +50,7 @@
 - **高吞吐并发评论抓取**：全面支持视频（BV/AV）、动态、专栏文章评论；采用流水线分页、受控并发楼中楼回复拉取与内联回复复用，全链路启用 HTTP/2 与系统原生 TLS（Windows Schannel），`max_pages=0` 可完整爬取全部评论。
 - **动态与关注流爬取**：支持指定用户 UID 空间动态，或通过 App 扫码登录（零依赖 SVG 二维码渲染）抓取个人关注页动态流。
 - **并发分批 LLM 舆论洞察**：对接兼容 OpenAI 格式的大语言模型（支持自定义 Base URL、模型名与 Key），通过并发分批请求与统一 HTTP/2 连接池加速抽样聚合与全量分批分析，输出情绪占比、主题排行、社会学/心理学深度透视与自定义分析视角。
-- **零依赖矢量可视化呈现**：情绪分布环形图、主题排行条形图、时间热度趋势、用户等级分布、全国/海外地域地图热力图，以及基于词频的客户端零依赖矢量 SVG 词云渲染与导出；桌面图标 PNG 资源压缩瘦身 97.8%。
+- **原生 GDI 高清词云与可视化呈现**：情绪分布环形图、主题排行条形图、时间热度趋势、用户等级分布、全国/海外地域地图热力图；内置 Windows 原生 GDI（`GetGlyphOutlineW` + 积分图像素碰撞）高清 PNG 词云引擎，提供 `light`（SimHei + CARTO Prism 11 色）、`dark`（DengXian + Dark Neon 10 色）与 `auto` 跟随界面主题，支持切换风格后原地瞬间重绘而无需重新调用 LLM（无 PNG 时自动回落矢量 SVG）；桌面图标 PNG 资源压缩瘦身 97.8%。
 - **原生内置 MCP (Model Context Protocol)**：原生 Rust 可执行文件通过 `bilibili-crawler mcp` 直接提供 stdio JSON-RPC 2.0 MCP 服务，AI Agent（Claude Desktop、Antigravity、Cursor、Cline 等）无需启动桌面端或 Python 环境即可直接调用爬取与分析工具。
 - **严密的安全设计**：LLM 凭据全程内存保密与自动脱敏、绝不落盘进报告与日志；抓取的评论内容自动封装安全标记 `<untrusted-data>`，防止 Prompt 注入攻击；CSV 导出内置防公式注入保护。
 
@@ -68,7 +68,7 @@
 | **LLM 舆论分析** | ✅ (并发抽样 / 全量分批) | ✅ | ✅ |
 | **自定义分析视角 (Prompt)** | ✅ | ✅ | ✅ |
 | **交互式图表展示** | ✅ (Recharts + 地图) | ❌ | ❌ |
-| **矢量词云图生成 (SVG)** | ✅ (客户端零依赖渲染) | ✅ (内置纯 Rust SVG) | ✅ (内置纯 Rust SVG) |
+| **高清词云图生成 (PNG / SVG)** | ✅ (原生 GDI PNG 双主题 + 原地重绘 / SVG 回落) | ✅ (原生 GDI PNG / SVG) | ✅ (原生 GDI PNG / SVG) |
 | **报告导出格式** | CSV / Markdown / JSON | CSV / Markdown / JSON | 结构化 ToolResult / 相对文件路径 |
 | **运行依赖环境** | 仅 Windows 10/11 x64<br>(**原生 Rust，免 Python**) | 原生单文件 `bilibili-crawler` (**免 Python**) | 原生 `bilibili-crawler mcp` (**免 Python**) |
 
@@ -78,7 +78,7 @@
 
 ### 方式一：桌面客户端（推荐普通用户，免 Python 环境）
 
-1. 前往 [GitHub Releases](https://github.com/Yi-luo-hua/BilibiliCrawler/releases) 下载最新的 Windows 安装包（如 `BilibiliCrawler-Setup-3.9.1-x64.exe`）。
+1. 前往 [GitHub Releases](https://github.com/Yi-luo-hua/BilibiliCrawler/releases) 下载最新的 Windows 安装包（如 `BilibiliCrawler-Setup-4.0.0-x64.exe`）。
 2. 双击安装后直接从桌面或开始菜单启动即可，**纯 Rust 原生进程内后端，无需预装 Python、Node.js 或任何运行库**。从旧版 v3.x 覆盖升级时，安装器会自动安全清理遗留的旧 Python sidecar 文件并保护历史运行数据。
 3. 界面展示：
 
@@ -171,7 +171,7 @@ bilibili-crawler analyze-run "20260928-120000-video-BV1GJ411x7h7" `
 - **报告导出**：一键导出 Markdown 格式（附带溯源信息与内嵌词云）或 JSON 结构化数据。
 
 ### 4. 界面个性化
-- 支持浅色 / 暗色两套主题。
+- 支持浅色 / 暗色两套界面主题，并可在设置中独立配置词云风格（`跟随界面` / `亮色经典` / `暗色霓虹`），切换词云主题时支持直接原地重绘已有结果，无需重新运行 LLM 分析。
 - 支持选取本地任意图片作为窗口壁纸，支持自由调节透明度与背景毛玻璃模糊强度。
 
 ---
@@ -242,7 +242,7 @@ BilibiliCrawler/
 ├─ Cargo.toml              # 根 Cargo Workspace 与 Release 体积优化配置
 ├─ crates/                 # 统一纯 Rust 核心工作区
 │  ├─ core/                # bilibili_crawler_core：HTTP/2+Schannel API、并发爬虫、CSV、RunStore v2、凭据与迁移
-│  ├─ analysis/            # bilibili_crawler_analysis：并发分批 LLM 分析、jieba-rs 分词、SVG 词云与报告
+│  ├─ analysis/            # bilibili_crawler_analysis：并发分批 LLM 分析、jieba-rs 分词、原生 GDI PNG / SVG 词云与报告
 │  ├─ service/             # bilibili_crawler_service：AgentService 编排、取消保护与 attempt 隔离
 │  └─ cli/                 # bilibili_crawler_cli：统一原生 CLI 与内置 stdio MCP Server (bilibili-crawler)
 ├─ desktop/                # Tauri 2 + React 19 桌面应用源码
@@ -257,18 +257,20 @@ BilibiliCrawler/
 
 ## 📝 版本更新亮点
 
-### 🚀 Unreleased：统一纯 Rust 架构重构
-- **零 Python 桌面端**：原生进程内 Rust 后端取代 PyInstaller Python sidecar，彻底消除 Python、matplotlib、numpy、Pillow 与 Tcl/Tk 运行时打包负担；安装器升级钩子自动安全清理旧版 `resources/backend` 残留并保护 v3.2.0 历史数据。
-- **原生统一 CLI + MCP**：单文件 `bilibili-crawler` 同时提供命令行工具与内置 stdio MCP Server（`bilibili-crawler mcp`）。
-- **端到端性能与资源瘦身**：并发分批 LLM 分析、HTTP/2 + Windows 原生 TLS（Schannel）、流水线并发评论/回复爬取与内联回复复用、客户端零依赖 SVG 词云与二维码渲染、桌面 PNG 图标压缩 `-97.8%`。
+### 🚀 v4.0.0：统一纯 Rust 架构与原生 GDI 词云
+- **零 Python 桌面端与统一 Workspace**：5-Crate 纯 Rust 工作区与进程内异步 Rust 后端彻底取代 PyInstaller Python sidecar，同步清理仓库历史 Python 实现与打包链路；安装器升级钩子自动安全清理旧版 `resources/backend` 残留并保护 v3.2.0 历史数据。
+- **原生 GDI 高清词云与双主题原地重绘**：基于 Windows GDI `GetGlyphOutlineW` + 积分图碰撞与 `png 0.17` 渲染 `light` / `dark` 双风格高清 PNG 词云，支持 `auto` / `light` / `dark` 独立配置与免重跑 LLM 的原地重绘。
+- **原生统一 CLI + MCP**：单文件 `bilibili-crawler` 同时提供命令行工具与内置 stdio MCP Server（`bilibili-crawler mcp`，7 个工具）。
+- **端到端性能与资源瘦身**：并发分批 LLM 分析、HTTP/2 + Windows 原生 TLS（Schannel）、流水线并发评论/回复爬取与内联回复复用、桌面 PNG 图标压缩 `-97.8%`。
+- 详细变更和构建验证见 [发布说明](docs/RELEASE_NOTES_4.0.0.md) 与 [发布记录](docs/RELEASE_4.0.0.md)。
 
-### 🌟 v3.9.1 (已发布基线)
+### 🌟 v3.9.1 (上一代 Python 混合架构基线)
 - **高清词云**：新生成词云由 800 × 440 提升至 3200 × 1760 像素，放大查看更清晰。
 - **复古宝石配色**：默认采用 Prism 冷暖配色，固定随机种子使相同词频的呈现可复现。
 - **桌面布局**：默认窗口调整为 1440 × 960，登录按钮文字保持单行，图标不再被挤压。
 - 详细变更和验证范围见 [发布说明](docs/RELEASE_NOTES_3.9.1.md) 与 [发布记录](docs/RELEASE_3.9.1.md)。
 
-👉 **[点击查阅完整历史更新日志 (v1.0.0 ~ Unreleased) »](CHANGELOG.md)**
+👉 **[点击查阅完整历史更新日志 (v1.0.0 ~ v4.0.0) »](CHANGELOG.md)**
 
 ---
 
