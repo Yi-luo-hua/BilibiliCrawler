@@ -3,15 +3,20 @@ import { listen } from "@tauri-apps/api/event";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   DEFAULT_ANALYSIS_CHART_KEYS,
+  DEFAULT_WORD_CLOUD_THEME,
   normalizeAnalysisChartKeys,
   normalizeCustomModules,
+  normalizeWordCloudTheme,
 } from "./analysisCharts";
 import { SidecarClient } from "./sidecarClient";
 import type {
+  AnalysisResult,
   SidecarBroadcastEvent,
   SidecarMessage,
   SidecarMethod,
+  ThemeMode,
   UIConfig,
+  WordCloudTheme,
 } from "../types";
 
 export const isTauri = () => "__TAURI_INTERNALS__" in window;
@@ -86,9 +91,10 @@ export async function chooseSavePath(
 
 const fallbackConfigKey = "bilibilicrawler-ui-config";
 
-export async function readConfig(): Promise<UIConfig> {
-  const defaults: UIConfig = {
+function createDefaultConfig(): UIConfig {
+  return {
     theme: "light",
+    word_cloud_theme: DEFAULT_WORD_CLOUD_THEME,
     background_path: "",
     background_opacity: 0.22,
     background_blur: true,
@@ -103,52 +109,65 @@ export async function readConfig(): Promise<UIConfig> {
     analysis_chart_keys: [...DEFAULT_ANALYSIS_CHART_KEYS],
     analysis_custom_modules: [],
   };
+}
+
+function normalizeLoadedConfig(loaded: Partial<UIConfig> | null | undefined): UIConfig {
+  const merged = {
+    ...createDefaultConfig(),
+    ...(loaded && typeof loaded === "object" ? loaded : {}),
+  };
+  const customModules = normalizeCustomModules(merged.analysis_custom_modules);
+  return {
+    ...merged,
+    word_cloud_theme: normalizeWordCloudTheme(merged.word_cloud_theme),
+    analysis_custom_modules: customModules,
+    analysis_chart_keys: normalizeAnalysisChartKeys(
+      merged.analysis_chart_keys,
+      undefined,
+      customModules.map((item): string => item.id),
+    ),
+  };
+}
+
+export async function readConfig(): Promise<UIConfig> {
   if (isTauri()) {
-    const loaded = {
-      ...defaults,
-      ...(await invoke<UIConfig>("read_ui_config")),
-    };
-    const customModules = normalizeCustomModules(loaded.analysis_custom_modules);
-    return {
-      ...loaded,
-      analysis_custom_modules: customModules,
-      analysis_chart_keys: normalizeAnalysisChartKeys(
-        loaded.analysis_chart_keys,
-        undefined,
-        customModules.map((item): string => item.id),
-      ),
-    };
+    return normalizeLoadedConfig(await invoke<Partial<UIConfig>>("read_ui_config"));
   }
   const raw = localStorage.getItem(fallbackConfigKey);
-  if (!raw) return defaults;
+  if (!raw) return createDefaultConfig();
   try {
-    const loaded = { ...defaults, ...JSON.parse(raw) };
-    const customModules = normalizeCustomModules(loaded.analysis_custom_modules);
-    return {
-      ...loaded,
-      analysis_custom_modules: customModules,
-      analysis_chart_keys: normalizeAnalysisChartKeys(
-        loaded.analysis_chart_keys,
-        undefined,
-        customModules.map((item): string => item.id),
-      ),
-    };
+    return normalizeLoadedConfig(JSON.parse(raw) as Partial<UIConfig>);
   } catch {
-    return defaults;
+    return createDefaultConfig();
   }
 }
 
 export async function writeConfig(config: UIConfig): Promise<UIConfig> {
   if (isTauri()) {
-    return invoke<UIConfig>("write_ui_config", { config });
+    return normalizeLoadedConfig(
+      await invoke<Partial<UIConfig>>("write_ui_config", { config }),
+    );
   }
   localStorage.setItem(fallbackConfigKey, JSON.stringify(config));
   return config;
 }
 
+export async function rerenderWordCloud(
+  wordCloudTheme: WordCloudTheme,
+  uiTheme: ThemeMode,
+): Promise<AnalysisResult | null> {
+  if (!isTauri()) return null;
+  return invoke<AnalysisResult>("rerender_word_cloud", {
+    wordCloudTheme,
+    uiTheme,
+  });
+}
+
 export async function setBackgroundFromPath(path: string): Promise<UIConfig> {
   if (!isTauri()) throw new Error("背景设置只在桌面应用中可用");
-  return invoke<UIConfig>("set_background_from_path", { source: path });
+  return normalizeLoadedConfig(
+    await invoke<Partial<UIConfig>>("set_background_from_path", { source: path }),
+  );
 }
 
 export async function clearBackground(): Promise<UIConfig> {
@@ -156,7 +175,9 @@ export async function clearBackground(): Promise<UIConfig> {
     localStorage.removeItem(fallbackConfigKey);
     return readConfig();
   }
-  return invoke<UIConfig>("clear_background");
+  return normalizeLoadedConfig(
+    await invoke<Partial<UIConfig>>("clear_background"),
+  );
 }
 
 export async function readBackgroundDataUrl(path: string): Promise<string> {

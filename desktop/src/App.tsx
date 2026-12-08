@@ -18,10 +18,13 @@ import { TaskWorkspace } from "./components/TaskWorkspace";
 import { TitleBar } from "./components/TitleBar";
 import {
   DEFAULT_ANALYSIS_CHART_KEYS,
+  DEFAULT_WORD_CLOUD_THEME,
   buildAnalysisChartAssets,
   getAutoAnalysisSource,
+  hasAnalysisChart,
   normalizeAnalysisChartKeys,
   normalizeCustomModules,
+  resolveWordCloudTheme,
 } from "./lib/analysisCharts";
 import { parseDynamicTarget } from "./lib/dynamicTarget";
 import { normalizeQrImageSrc } from "./lib/qr";
@@ -33,6 +36,7 @@ import {
   readBackgroundDataUrl,
   readConfig,
   readLlmApiKey,
+  rerenderWordCloud,
   sendSidecar,
   sendSidecarWithTimeout,
   writeConfig,
@@ -46,6 +50,7 @@ import type {
   SidecarBroadcastEvent,
   Stats,
   TaskMode,
+  ThemeMode,
   UIConfig,
 } from "./types";
 
@@ -87,6 +92,7 @@ export function App() {
   const [forms, setForms] = useState<FormsState>(initialForms);
   const [config, setConfig] = useState<UIConfig>({
     theme: "light",
+    word_cloud_theme: DEFAULT_WORD_CLOUD_THEME,
     background_path: "",
     background_opacity: 0.22,
     background_blur: true,
@@ -126,6 +132,22 @@ export function App() {
   const [llmApiKey, setLlmApiKey] = useState("");
   const lastConfigSave = useRef(JSON.stringify(config));
   const lastApiKeySave = useRef(llmApiKey);
+  const rerenderRequestIdRef = useRef(0);
+  const pendingAnalysisThemeRef = useRef<ThemeMode | null>(null);
+  const renderedWordCloudRef = useRef<{
+    generatedAt: string;
+    theme: ThemeMode;
+  } | null>(null);
+  const effectiveWordCloudTheme = resolveWordCloudTheme(
+    config.word_cloud_theme,
+    config.theme,
+  );
+  const analysisGeneratedAt = analysisResult?.meta.generated_at ?? "";
+  const hasWordCloudData = Boolean(
+    analysisResult &&
+      hasAnalysisChart(analysisResult, "word_cloud") &&
+      analysisResult.word_counts.length > 0,
+  );
   const running =
     taskState.phase === "starting" ||
     taskState.phase === "running" ||
@@ -210,6 +232,82 @@ export function App() {
       pushLog(`保存 API Key 失败：${String(error)}`);
     });
   }, [llmApiKey, configLoaded]);
+
+  useEffect(() => {
+    if (!configLoaded) return;
+    if (!hasWordCloudData) {
+      renderedWordCloudRef.current = null;
+      rerenderRequestIdRef.current += 1;
+      return;
+    }
+
+    const expectedGeneratedAt = analysisGeneratedAt;
+    const currentRendered = renderedWordCloudRef.current;
+    if (!currentRendered || currentRendered.generatedAt !== expectedGeneratedAt) {
+      const initialTheme =
+        pendingAnalysisThemeRef.current ?? effectiveWordCloudTheme;
+      pendingAnalysisThemeRef.current = null;
+      renderedWordCloudRef.current = {
+        generatedAt: expectedGeneratedAt,
+        theme: initialTheme,
+      };
+      if (initialTheme === effectiveWordCloudTheme) {
+        return;
+      }
+    } else if (currentRendered.theme === effectiveWordCloudTheme) {
+      rerenderRequestIdRef.current += 1;
+      return;
+    }
+
+    if (!isTauri()) {
+      renderedWordCloudRef.current = {
+        generatedAt: expectedGeneratedAt,
+        theme: effectiveWordCloudTheme,
+      };
+      return;
+    }
+
+    const requestId = ++rerenderRequestIdRef.current;
+    const targetTheme = effectiveWordCloudTheme;
+
+    rerenderWordCloud(config.word_cloud_theme, config.theme)
+      .then((updated) => {
+        if (requestId !== rerenderRequestIdRef.current || !updated) return;
+        renderedWordCloudRef.current = {
+          generatedAt: expectedGeneratedAt,
+          theme: targetTheme,
+        };
+        setAnalysisResult((current) => {
+          if (
+            !current ||
+            (current.meta.generated_at ?? "") !== expectedGeneratedAt
+          ) {
+            return current;
+          }
+          return updated;
+        });
+        pushLog(
+          `词云图已切换为${targetTheme === "dark" ? "暗色" : "亮色"}风格`,
+        );
+      })
+      .catch((error) => {
+        if (requestId !== rerenderRequestIdRef.current) return;
+        const message = `重新渲染词云失败：${error instanceof Error ? error.message : String(error)}`;
+        toast.error(message);
+        pushLog(message);
+      });
+
+    return () => {
+      if (rerenderRequestIdRef.current === requestId) {
+        rerenderRequestIdRef.current += 1;
+      }
+    };
+  }, [
+    configLoaded,
+    effectiveWordCloudTheme,
+    hasWordCloudData,
+    analysisGeneratedAt,
+  ]);
 
   const currentHasData =
     mode === "comments"
@@ -397,6 +495,9 @@ export function App() {
           resetStartState();
           return;
         }
+        pendingAnalysisThemeRef.current = effectiveWordCloudTheme;
+        renderedWordCloudRef.current = null;
+        rerenderRequestIdRef.current += 1;
         setAnalysisResult(null);
         const customModules = normalizeCustomModules(config.analysis_custom_modules);
         await sendSidecarWithTimeout("analysis.start", {
@@ -404,6 +505,8 @@ export function App() {
           strategy: config.analysis_strategy,
           sample_size: config.analysis_sample_size,
           batch_size: config.analysis_batch_size,
+          word_cloud_theme: config.word_cloud_theme,
+          ui_theme: config.theme,
           chart_keys: normalizeAnalysisChartKeys(
             config.analysis_chart_keys,
             analysisSource,
@@ -458,6 +561,9 @@ export function App() {
         });
       }
     } catch (error) {
+      if (taskMode === "analysis") {
+        pendingAnalysisThemeRef.current = null;
+      }
       const message = `启动${taskName}失败：${error instanceof Error ? error.message : String(error)}`;
       dispatchTask({ type: "start.failed", mode: taskMode });
       pushLog(message);

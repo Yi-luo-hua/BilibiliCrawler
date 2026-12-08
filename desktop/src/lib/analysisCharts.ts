@@ -9,6 +9,8 @@ import type {
   ChartDatum,
   CustomAnalysisModule,
   CustomAnalysisModuleId,
+  ThemeMode,
+  WordCloudTheme,
 } from "../types";
 
 export interface ChinaMapLocation {
@@ -31,6 +33,27 @@ export const analysisChartOptions: Array<{ key: AnalysisChartKey; label: string;
 
 export const DEFAULT_ANALYSIS_CHART_KEYS = analysisChartOptions.map((item) => item.key);
 export const DYNAMICS_UNSUPPORTED_CHART_KEYS: AnalysisChartKey[] = ["time_trend", "level_distribution", "region_map", "deep_analysis"];
+export const DEFAULT_WORD_CLOUD_THEME: WordCloudTheme = "auto";
+
+export function normalizeWordCloudTheme(value: unknown): WordCloudTheme {
+  if (typeof value !== "string") return DEFAULT_WORD_CLOUD_THEME;
+  const normalized = value.trim().toLowerCase();
+  if (normalized === "auto" || normalized === "light" || normalized === "dark") {
+    return normalized;
+  }
+  return DEFAULT_WORD_CLOUD_THEME;
+}
+
+export function resolveWordCloudTheme(
+  wordCloudTheme: unknown,
+  uiTheme: ThemeMode,
+): ThemeMode {
+  const normalized = normalizeWordCloudTheme(wordCloudTheme);
+  if (normalized === "light" || normalized === "dark") {
+    return normalized;
+  }
+  return uiTheme === "dark" ? "dark" : "light";
+}
 
 const chartTitleByKey = Object.fromEntries(analysisChartOptions.map((item) => [item.key, item.label])) as Record<AnalysisChartKey, string>;
 
@@ -243,22 +266,25 @@ export async function buildAnalysisChartAssets(result: AnalysisResult): Promise<
     // Text-shaped modules have no chart asset to export.
     if (key === "deep_analysis" || isCustomModuleKey(key)) continue;
     if (key === "word_cloud") {
+      const imageDataUrl = result.word_cloud_image?.trim() || "";
       const imagePath = result.word_cloud_image_path?.trim() || "";
-      const isSvgPath = imagePath.toLowerCase().endsWith(".svg");
-      if (imagePath && !isSvgPath) {
+      const lowerPath = imagePath.toLowerCase();
+      const isPngPath = lowerPath.endsWith(".png");
+      const isSvgPath = lowerPath.endsWith(".svg");
+      if (imageDataUrl.startsWith("data:image/png;base64,")) {
+        assets.push({
+          key,
+          filename: "word-cloud.png",
+          title: chartTitleByKey[key],
+          data_url: imageDataUrl,
+          mime_type: "image/png"
+        });
+      } else if (isPngPath) {
         assets.push({
           key,
           filename: "word-cloud.png",
           title: chartTitleByKey[key],
           file_path: imagePath,
-          mime_type: "image/png"
-        });
-      } else if (result.word_cloud_image?.startsWith("data:image/png;base64,")) {
-        assets.push({
-          key,
-          filename: "word-cloud.png",
-          title: chartTitleByKey[key],
-          data_url: result.word_cloud_image,
           mime_type: "image/png"
         });
       } else {
@@ -270,7 +296,7 @@ export async function buildAnalysisChartAssets(result: AnalysisResult): Promise<
             title: chartTitleByKey[key],
             svg: inlineSvg
           });
-        } else if (imagePath && isSvgPath) {
+        } else if (isSvgPath) {
           assets.push({
             key,
             filename: fileNameByKey[key],

@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type Dispatch, type ReactNode, type SetStateAction } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { toast } from "sonner";
+import { isTauri } from "../lib/tauri";
 import { AlertTriangle, BrainCircuit, Database, FileText, Gauge, MapPinned, Maximize2, Tags, X } from "lucide-react";
 import {
   Bar,
@@ -622,80 +623,93 @@ function RegionMap({ regionCounts, overseasCounts }: { regionCounts: ChartDatum[
 }
 
 function WordCloud({ image, imagePath, data }: { image?: string; imagePath?: string; data: ChartDatum[] }) {
+  const trimmedImage = image?.trim() || "";
+  const trimmedPath = imagePath?.trim() || "";
+  const source = trimmedImage || (trimmedPath && isTauri() ? convertFileSrc(trimmedPath) : "");
+  const [imageFailed, setImageFailed] = useState(false);
+
+  useEffect(() => {
+    setImageFailed(false);
+  }, [source]);
+
+  const useBackendImage = Boolean(source) && !imageFailed;
   const layout = useMemo(
-    () => layoutWordCloud(data, { width: WORD_CLOUD_DEFAULT_WIDTH, height: WORD_CLOUD_DEFAULT_HEIGHT }),
-    [data],
+    () =>
+      useBackendImage
+        ? null
+        : layoutWordCloud(data, { width: WORD_CLOUD_DEFAULT_WIDTH, height: WORD_CLOUD_DEFAULT_HEIGHT }),
+    [data, useBackendImage],
   );
   const [hovered, setHovered] = useState<PlacedWord | null>(null);
 
-  if (layout.words.length > 0) {
+  if (useBackendImage) {
     return (
       <div className="word-cloud" aria-label="词云图">
-        <div className="word-cloud-stage">
-          <svg
-            className={hovered ? "word-cloud-svg has-hover" : "word-cloud-svg"}
-            viewBox={`0 0 ${layout.width} ${layout.height}`}
-            role="img"
-            aria-label={`词云图，包含 ${layout.words.length} 个高频词`}
-            onMouseLeave={() => setHovered(null)}
-          >
-            {layout.words.map((word) => {
-              const isActive = hovered?.text === word.text;
-              const transform = word.rotate !== 0 ? `rotate(${word.rotate} ${word.x} ${word.y})` : undefined;
-              return (
-                <text
-                  key={word.text}
-                  className={isActive ? "word-cloud-word active" : "word-cloud-word"}
-                  x={word.x}
-                  y={word.y}
-                  transform={transform}
-                  textAnchor="middle"
-                  dominantBaseline="central"
-                  fontFamily={WORD_CLOUD_FONT_FAMILY}
-                  fontSize={word.fontSize}
-                  fontWeight={word.fontWeight}
-                  fill={word.color}
-                  onMouseEnter={() => setHovered(word)}
-                  onFocus={() => setHovered(word)}
-                  onBlur={() => setHovered((current) => (current?.text === word.text ? null : current))}
-                  tabIndex={0}
-                >
-                  <title>{`${word.text}：${word.value} 次`}</title>
-                  {word.text}
-                </text>
-              );
-            })}
-          </svg>
-          {hovered ? (
-            <div className="word-cloud-tooltip chart-tooltip" role="status" aria-live="polite">
-              <strong>{hovered.text}</strong>
-              <p>
-                <i style={{ background: hovered.color }} />
-                <span>频次</span>
-                <b>{hovered.value} 次</b>
-              </p>
-              <p>
-                <i style={{ background: "var(--muted)" }} />
-                <span>占比</span>
-                <b>{formatPercentValue(hovered.share * 100)}</b>
-              </p>
-            </div>
-          ) : null}
-        </div>
+        <img
+          className="word-cloud-image"
+          src={source}
+          alt={`词云图，包含 ${data.length} 个高频词`}
+          onError={() => setImageFailed(true)}
+        />
       </div>
     );
   }
 
-  // Fall back to legacy backend-rendered image when word_counts is empty.
-  const source = image || (imagePath ? convertFileSrc(imagePath) : "");
-  if (!source) return <EmptyChart />;
+  if (!layout || layout.words.length === 0) return <EmptyChart />;
+
   return (
     <div className="word-cloud" aria-label="词云图">
-      <img
-        className="word-cloud-image"
-        src={source}
-        alt={`词云图，包含 ${data.length} 个高频词`}
-      />
+      <div className="word-cloud-stage">
+        <svg
+          className={hovered ? "word-cloud-svg has-hover" : "word-cloud-svg"}
+          viewBox={`0 0 ${layout.width} ${layout.height}`}
+          role="img"
+          aria-label={`词云图，包含 ${layout.words.length} 个高频词`}
+          onMouseLeave={() => setHovered(null)}
+        >
+          {layout.words.map((word) => {
+            const isActive = hovered?.text === word.text;
+            const transform = word.rotate !== 0 ? `rotate(${word.rotate} ${word.x} ${word.y})` : undefined;
+            return (
+              <text
+                key={word.text}
+                className={isActive ? "word-cloud-word active" : "word-cloud-word"}
+                x={word.x}
+                y={word.y}
+                transform={transform}
+                textAnchor="middle"
+                dominantBaseline="central"
+                fontFamily={WORD_CLOUD_FONT_FAMILY}
+                fontSize={word.fontSize}
+                fontWeight={word.fontWeight}
+                fill={word.color}
+                onMouseEnter={() => setHovered(word)}
+                onFocus={() => setHovered(word)}
+                onBlur={() => setHovered((current) => (current?.text === word.text ? null : current))}
+                tabIndex={0}
+              >
+                <title>{`${word.text}：${word.value} 次`}</title>
+                {word.text}
+              </text>
+            );
+          })}
+        </svg>
+        {hovered ? (
+          <div className="word-cloud-tooltip chart-tooltip" role="status" aria-live="polite">
+            <strong>{hovered.text}</strong>
+            <p>
+              <i style={{ background: hovered.color }} />
+              <span>频次</span>
+              <b>{hovered.value} 次</b>
+            </p>
+            <p>
+              <i style={{ background: "var(--muted)" }} />
+              <span>占比</span>
+              <b>{formatPercentValue(hovered.share * 100)}</b>
+            </p>
+          </div>
+        ) : null}
+      </div>
     </div>
   );
 }

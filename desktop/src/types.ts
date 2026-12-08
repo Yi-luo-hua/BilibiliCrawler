@@ -1,5 +1,6 @@
 export type Mode = "comments" | "dynamics" | "analysis" | "settings";
 export type ThemeMode = "light" | "dark";
+export type WordCloudTheme = "auto" | "light" | "dark";
 export type AnalysisSource = "comments" | "dynamics" | "all";
 export type AnalysisStrategy = "sample" | "full";
 export type TaskMode = Exclude<Mode, "settings">;
@@ -25,6 +26,7 @@ export type AnalysisChartKey =
 
 export interface UIConfig {
   theme: ThemeMode;
+  word_cloud_theme: WordCloudTheme;
   background_path: string;
   background_opacity: number;
   background_blur: boolean;

@@ -77,7 +77,7 @@ test("word cloud export generates word-cloud.svg directly from word_counts when 
   assert.ok(asset.svg!.includes("<title>画质：120 次</title>"));
 });
 
-test("word cloud export preserves legacy backend PNG assets when provided", async () => {
+test("word cloud export prefers PNG assets (in-memory data URL first, then .png path) over SVG fallback", async () => {
   const pngDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1sAAAAASUVORK5CYII=";
   const fromDataUrl = await buildAnalysisChartAssets({
     meta: { source: "comments", chart_keys: ["word_cloud"] },
@@ -87,14 +87,31 @@ test("word cloud export preserves legacy backend PNG assets when provided", asyn
   assert.equal(fromDataUrl[0].filename, "word-cloud.png");
   assert.equal(fromDataUrl[0].data_url, pngDataUrl);
   assert.equal(fromDataUrl[0].mime_type, "image/png");
+  assert.equal(fromDataUrl[0].svg, undefined);
+
+  // When both freshly rerendered in-memory PNG data URL and an on-disk path
+  // exist, data_url must win so exports always use the latest rerendered image.
+  const fromBoth = await buildAnalysisChartAssets({
+    meta: { source: "comments", chart_keys: ["word_cloud"] },
+    word_counts: [{ name: "高燃", value: 88 }],
+    word_cloud_image: pngDataUrl,
+    word_cloud_image_path: "/tmp/word_cloud.png",
+  } as AnalysisResult);
+  assert.equal(fromBoth[0].filename, "word-cloud.png");
+  assert.equal(fromBoth[0].data_url, pngDataUrl);
+  assert.equal(fromBoth[0].file_path, undefined);
+  assert.equal(fromBoth[0].svg, undefined);
+  assert.equal(fromBoth[0].mime_type, "image/png");
 
   const fromPath = await buildAnalysisChartAssets({
     meta: { source: "comments", chart_keys: ["word_cloud"] },
     word_counts: [{ name: "测试", value: 10 }],
-    word_cloud_image_path: "/tmp/word_cloud.png",
+    word_cloud_image_path: "/tmp/word_cloud.PNG",
   } as AnalysisResult);
   assert.equal(fromPath[0].filename, "word-cloud.png");
-  assert.equal(fromPath[0].file_path, "/tmp/word_cloud.png");
+  assert.equal(fromPath[0].file_path, "/tmp/word_cloud.PNG");
+  assert.equal(fromPath[0].mime_type, "image/png");
+  assert.equal(fromPath[0].svg, undefined);
 });
 
 test("word cloud export falls back to SVG data URL or empty SVG when word_counts is empty", async () => {

@@ -361,10 +361,14 @@ button {
   gap: 18px;
   margin-top: 28px;
 }
+.settings-grid {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
 .field {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
   color: var(--muted);
 }
 .field.wide {
@@ -1048,12 +1052,11 @@ button {
 .word-cloud-image {
   display: block;
   width: 100%;
-  min-height: 380px;
-  aspect-ratio: 1400 / 760;
+  aspect-ratio: 1600 / 880;
   object-fit: contain;
   border: 1px solid color-mix(in srgb, var(--line) 72%, transparent);
   border-radius: 18px;
-  background: #ffffff;
+  background: transparent;
 }
 .stacked-analysis-group {
   border: 1px solid var(--line);

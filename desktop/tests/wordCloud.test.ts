@@ -1,13 +1,16 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  DEFAULT_WORD_CLOUD_THEME,
   WORD_CLOUD_PALETTE,
   boxesOverlap,
   layoutWordCloud,
   normalizeWordCloudData,
+  normalizeWordCloudTheme,
+  resolveWordCloudTheme,
   wordCloudSvg,
 } from "../src/lib/analysisCharts.ts";
-import type { ChartDatum } from "../src/types.ts";
+import type { ChartDatum, UIConfig } from "../src/types.ts";
 
 const SAMPLE_WORDS: ChartDatum[] = Array.from({ length: 80 }, (_, index) => {
   const stems = [
@@ -123,4 +126,37 @@ test("wordCloudSvg escapes XML special characters and preserves frequency titles
   assert.ok(svg.includes("A&amp;B &lt;script&gt;&quot;x&quot;&lt;/script&gt;"));
   assert.ok(!svg.includes("<script>"));
   assert.ok(svg.includes("<title>评论热词：33 次</title>"));
+});
+
+test("word_cloud_theme normalization defaults legacy or unknown values to auto", () => {
+  assert.equal(DEFAULT_WORD_CLOUD_THEME, "auto");
+
+  const legacyConfig: Partial<UIConfig> = { theme: "dark" };
+  assert.equal(normalizeWordCloudTheme(legacyConfig.word_cloud_theme), "auto");
+
+  for (const unknown of [undefined, null, "", "   ", "sepia", "classic", 42, {}, []]) {
+    assert.equal(normalizeWordCloudTheme(unknown), "auto", `unexpected result for ${String(unknown)}`);
+  }
+
+  assert.equal(normalizeWordCloudTheme("auto"), "auto");
+  assert.equal(normalizeWordCloudTheme("light"), "light");
+  assert.equal(normalizeWordCloudTheme("dark"), "dark");
+  assert.equal(normalizeWordCloudTheme(" LIGHT "), "light");
+  assert.equal(normalizeWordCloudTheme("Dark"), "dark");
+});
+
+test("resolveWordCloudTheme follows UI theme when auto and respects explicit light/dark overrides", () => {
+  assert.equal(resolveWordCloudTheme("auto", "light"), "light");
+  assert.equal(resolveWordCloudTheme("auto", "dark"), "dark");
+
+  // Legacy missing or unknown values normalize to auto and follow the UI theme.
+  assert.equal(resolveWordCloudTheme(undefined, "light"), "light");
+  assert.equal(resolveWordCloudTheme(undefined, "dark"), "dark");
+  assert.equal(resolveWordCloudTheme("unknown", "dark"), "dark");
+
+  // Explicit themes override UI theme.
+  assert.equal(resolveWordCloudTheme("light", "light"), "light");
+  assert.equal(resolveWordCloudTheme("light", "dark"), "light");
+  assert.equal(resolveWordCloudTheme("dark", "light"), "dark");
+  assert.equal(resolveWordCloudTheme("dark", "dark"), "dark");
 });

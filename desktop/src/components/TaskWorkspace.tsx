@@ -2,7 +2,7 @@ import { CSSProperties, Dispatch, SetStateAction } from "react";
 import { ImagePlus, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
 import { chooseBackground, clearBackground, readBackgroundDataUrl, setBackgroundFromPath } from "../lib/tauri";
-import type { Mode, UIConfig } from "../types";
+import type { Mode, UIConfig, WordCloudTheme } from "../types";
 import type { FormsState } from "../App";
 
 interface Props {
@@ -78,6 +78,22 @@ export function TaskWorkspace({
             <select value={config.theme} onChange={(event) => setConfig((c) => ({ ...c, theme: event.target.value as UIConfig["theme"] }))}>
               <option value="light">浅色</option>
               <option value="dark">暗色</option>
+            </select>
+          </label>
+          <label className="field">
+            <span>词云风格</span>
+            <select
+              value={config.word_cloud_theme}
+              onChange={(event) =>
+                setConfig((c) => ({
+                  ...c,
+                  word_cloud_theme: event.target.value as WordCloudTheme,
+                }))
+              }
+            >
+              <option value="auto">跟随界面主题</option>
+              <option value="light">亮色经典（SimHei）</option>
+              <option value="dark">暗色全横排（DengXian）</option>
             </select>
           </label>
           <label className="field">
