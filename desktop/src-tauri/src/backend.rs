@@ -1318,8 +1318,11 @@ impl DesktopBackendInner {
                         .collect::<Vec<_>>()
                         .join("; ");
                     if !cookie_str.is_empty() {
+                        // `AgentService` shares this `BilibiliApi` (`Arc<BilibiliApiInner>`), so
+                        // updating `self.api` propagates the Cookie header to comment crawls while
+                        // keeping `AgentService::cookie()` empty (preventing CLI-only
+                        // `BILIBILI_COOKIE` warnings on desktop runs with unlocated comments).
                         self.api.set_cookie(&cookie_str);
-                        self.agent_service.set_cookie(&cookie_str);
                     }
                     self.logged_in.store(true, Ordering::SeqCst);
                     emit_event(

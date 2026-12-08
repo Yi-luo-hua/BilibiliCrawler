@@ -890,11 +890,16 @@ async fn qr_login_svg_generation_poll_states_cookie_propagation_and_cancel() {
         ],
     );
 
+    let unlocated_crawler = StubCommentCrawler::new(vec![
+        sample_comment(1, false, "无属地历史评论", 1, ""),
+    ]);
+
     let backend = DesktopBackend::builder(
         Arc::clone(&sink) as Arc<dyn EventSink>,
         tokio::runtime::Handle::current(),
     )
     .store(RunStore::new(Some(dir.path().to_path_buf())).unwrap())
+    .crawler_backend(Arc::clone(&unlocated_crawler) as Arc<dyn CommentCrawlerBackend>)
     .qr_backend(Arc::clone(&qr_backend) as Arc<dyn QrLoginBackend>)
     .qr_poll_interval(Duration::from_millis(15))
     .emit_ready_on_first_request(false)
@@ -922,7 +927,8 @@ async fn qr_login_svg_generation_poll_states_cookie_propagation_and_cancel() {
     assert_eq!(login_evt["cookies"]["SESSDATA"], "sess_secret_token_999");
     assert!(backend.is_logged_in());
 
-    // Cookie must be propagated to BOTH shared BilibiliApi and AgentService.
+    // Cookie propagates via shared BilibiliApi (`Arc`), while AgentService's own CLI cookie
+    // remains empty so desktop never emits CLI-only `BILIBILI_COOKIE` warnings.
     assert!(backend
         .api()
         .get_cookie()
@@ -930,13 +936,42 @@ async fn qr_login_svg_generation_poll_states_cookie_propagation_and_cancel() {
         .contains("SESSDATA=sess_secret_token_999"));
     assert!(backend
         .agent_service()
-        .cookie()
+        .api()
+        .get_cookie()
+        .unwrap_or_default()
         .contains("SESSDATA=sess_secret_token_999"));
+    assert!(backend.agent_service().cookie().is_empty());
 
     assert!(sink
         .frames()
         .iter()
         .any(|f| f["event"] == "log" && f["message"] == "已扫码，请在手机上确认登录"));
+
+    // Post-QR crawl of comments without IP locations must NOT emit any BILIBILI_COOKIE warning.
+    let after_qr = sink.len();
+    backend
+        .dispatch(json!({"id": "post-qr-crawl", "method": "comments.start", "params": {"input": "BV1xx411c7mD"}}))
+        .unwrap();
+    let _ = sink.wait_idle(after_qr, "comments").await;
+    let post_qr_frames = &sink.frames()[after_qr..];
+    assert!(
+        !post_qr_frames.iter().any(|f| {
+            f.get("message")
+                .and_then(Value::as_str)
+                .is_some_and(|m| m.contains("BILIBILI_COOKIE"))
+        }),
+        "desktop post-QR crawl must not emit BILIBILI_COOKIE warning: {post_qr_frames:#?}"
+    );
+    let run_id = backend.last_comment_run_id();
+    let manifest = backend.agent_service().store().read_manifest(&run_id).unwrap();
+    let manifest_warnings = manifest["warnings"].as_array().unwrap();
+    assert!(
+        !manifest_warnings.iter().any(|w| {
+            w.as_str()
+                .is_some_and(|m| m.contains("BILIBILI_COOKIE"))
+        }),
+        "manifest must not record CLI-only BILIBILI_COOKIE warning: {manifest_warnings:#?}"
+    );
 
     // Verify duplicate rejection + qr.login.cancel + expired (86038).
     let qr_cancel_backend = StubQrBackend::new(
