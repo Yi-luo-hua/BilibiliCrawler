@@ -1,0 +1,25 @@
+[package]
+name = "bilibili_crawler_analysis"
+version = "3.9.1"
+edition = "2021"
+description = "Concurrent Rust LLM opinion analysis, Chinese segmentation, aggregation, SVG word cloud, Markdown reports, and diagnostics for BilibiliCrawler."
+
+[features]
+default = ["jieba"]
+jieba = ["dep:jieba-rs"]
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+jieba-rs = { version = "0.7", optional = true }
+native-tls = "0.2"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "gzip", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+url = "2"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
