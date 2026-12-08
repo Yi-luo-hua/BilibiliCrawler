@@ -9,13 +9,16 @@ export function normalizeQrImageSrc(image: unknown): string {
   const trimmed = image.trim();
   if (!trimmed) return "";
 
-  if (
-    trimmed.startsWith("data:image/png;base64,") ||
-    trimmed.startsWith("data:image/svg+xml;base64,") ||
-    trimmed.startsWith("data:image/jpeg;base64,") ||
-    trimmed.startsWith("data:image/webp;base64,")
-  ) {
-    return trimmed;
+  const base64Prefixes = [
+    "data:image/png;base64,",
+    "data:image/svg+xml;base64,",
+    "data:image/jpeg;base64,",
+    "data:image/webp;base64,",
+  ];
+  for (const prefix of base64Prefixes) {
+    if (trimmed.startsWith(prefix)) {
+      return trimmed.slice(prefix.length).trim() ? trimmed : "";
+    }
   }
 
   if (trimmed.startsWith("data:image/svg+xml")) {

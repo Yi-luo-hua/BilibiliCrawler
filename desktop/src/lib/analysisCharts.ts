@@ -243,14 +243,15 @@ export async function buildAnalysisChartAssets(result: AnalysisResult): Promise<
     // Text-shaped modules have no chart asset to export.
     if (key === "deep_analysis" || isCustomModuleKey(key)) continue;
     if (key === "word_cloud") {
-      if (result.word_cloud_image_path) {
-        const isSvgPath = result.word_cloud_image_path.toLowerCase().endsWith(".svg");
+      const imagePath = result.word_cloud_image_path?.trim() || "";
+      const isSvgPath = imagePath.toLowerCase().endsWith(".svg");
+      if (imagePath && !isSvgPath) {
         assets.push({
           key,
-          filename: isSvgPath ? "word-cloud.svg" : "word-cloud.png",
+          filename: "word-cloud.png",
           title: chartTitleByKey[key],
-          file_path: result.word_cloud_image_path,
-          mime_type: isSvgPath ? "image/svg+xml" : "image/png"
+          file_path: imagePath,
+          mime_type: "image/png"
         });
       } else if (result.word_cloud_image?.startsWith("data:image/png;base64,")) {
         assets.push({
@@ -261,13 +262,28 @@ export async function buildAnalysisChartAssets(result: AnalysisResult): Promise<
           mime_type: "image/png"
         });
       } else {
-        const svg = buildWordCloudExportSvg(chartTitleByKey[key], result.word_counts, result.word_cloud_image);
-        if (svg) {
+        const inlineSvg = buildWordCloudInlineSvg(chartTitleByKey[key], result.word_counts, result.word_cloud_image);
+        if (inlineSvg) {
           assets.push({
             key,
             filename: fileNameByKey[key],
             title: chartTitleByKey[key],
-            svg
+            svg: inlineSvg
+          });
+        } else if (imagePath && isSvgPath) {
+          assets.push({
+            key,
+            filename: fileNameByKey[key],
+            title: chartTitleByKey[key],
+            file_path: imagePath,
+            mime_type: "image/svg+xml"
+          });
+        } else {
+          assets.push({
+            key,
+            filename: fileNameByKey[key],
+            title: chartTitleByKey[key],
+            svg: emptySvg(chartTitleByKey[key])
           });
         }
       }
@@ -934,7 +950,7 @@ export function wordCloudSvg(title: string, data: readonly ChartDatum[] | undefi
   return wrapSvg(title, 920, 540, content, `共 ${layout.totalWords} 个高频词`);
 }
 
-function buildWordCloudExportSvg(
+function buildWordCloudInlineSvg(
   title: string,
   wordCounts: readonly ChartDatum[] | undefined,
   legacyImage?: string,
@@ -943,9 +959,7 @@ function buildWordCloudExportSvg(
   if (normalized.length > 0) {
     return wordCloudSvg(title, wordCounts);
   }
-  const decodedSvg = decodeSvgDataUrl(legacyImage);
-  if (decodedSvg) return decodedSvg;
-  return emptySvg(title);
+  return decodeSvgDataUrl(legacyImage);
 }
 
 function decodeSvgDataUrl(value: string | undefined): string {

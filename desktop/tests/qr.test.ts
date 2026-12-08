@@ -24,7 +24,20 @@ test("normalizeQrImageSrc accepts PNG and SVG data URLs as well as raw SVG marku
 });
 
 test("normalizeQrImageSrc rejects empty or unsafe values", () => {
-  for (const invalid of ["", "   ", null, undefined, 123, "javascript:alert(1)", "https://example.com/qr.png", "data:text/html,<script>"]) {
+  for (const invalid of [
+    "",
+    "   ",
+    null,
+    undefined,
+    123,
+    "data:image/png;base64,",
+    "data:image/svg+xml;base64,",
+    "data:image/svg+xml;base64,   ",
+    "data:image/svg+xml;utf8,",
+    "javascript:alert(1)",
+    "https://example.com/qr.png",
+    "data:text/html,<script>",
+  ]) {
     assert.equal(normalizeQrImageSrc(invalid), "");
   }
 });

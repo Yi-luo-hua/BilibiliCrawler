@@ -115,3 +115,35 @@ test("word cloud export falls back to SVG data URL or empty SVG when word_counts
   assert.equal(empty[0].filename, "word-cloud.svg");
   assert.ok(empty[0].svg?.includes("暂无可导出的图表数据"));
 });
+
+test("word cloud export emits inline SVG when word_cloud_image_path is an .svg file", async () => {
+  const fromWordsAndSvgPath = await buildAnalysisChartAssets({
+    meta: { source: "comments", chart_keys: ["word_cloud"] },
+    word_counts: [{ name: "高能", value: 99 }],
+    word_cloud_image_path: "/tmp/word_cloud.svg",
+  } as AnalysisResult);
+  assert.equal(fromWordsAndSvgPath[0].filename, "word-cloud.svg");
+  assert.ok(fromWordsAndSvgPath[0].svg?.startsWith("<svg "));
+  assert.ok(fromWordsAndSvgPath[0].svg?.includes("高能"));
+  assert.equal(fromWordsAndSvgPath[0].file_path, undefined);
+
+  const rawSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40"><text>备份</text></svg>';
+  const fromDataUrlAndSvgPath = await buildAnalysisChartAssets({
+    meta: { source: "comments", chart_keys: ["word_cloud"] },
+    word_counts: [],
+    word_cloud_image: `data:image/svg+xml;base64,${Buffer.from(rawSvg, "utf8").toString("base64")}`,
+    word_cloud_image_path: "/tmp/word_cloud.svg",
+  } as AnalysisResult);
+  assert.equal(fromDataUrlAndSvgPath[0].filename, "word-cloud.svg");
+  assert.equal(fromDataUrlAndSvgPath[0].svg, rawSvg);
+  assert.equal(fromDataUrlAndSvgPath[0].file_path, undefined);
+
+  const onlySvgPath = await buildAnalysisChartAssets({
+    meta: { source: "comments", chart_keys: ["word_cloud"] },
+    word_counts: [],
+    word_cloud_image_path: "/tmp/word_cloud.svg",
+  } as AnalysisResult);
+  assert.equal(onlySvgPath[0].filename, "word-cloud.svg");
+  assert.equal(onlySvgPath[0].file_path, "/tmp/word_cloud.svg");
+  assert.equal(onlySvgPath[0].mime_type, "image/svg+xml");
+});
