@@ -118,7 +118,12 @@ function Ensure-Download {
         Remove-Item -LiteralPath $Output -Force
     }
 
-    & curl.exe -L --retry 5 --retry-all-errors --retry-delay 3 --connect-timeout 30 -o $Output $Url
+    $CurlArgs = @("-L", "--retry", "5", "--retry-all-errors", "--retry-delay", "3", "--connect-timeout", "30")
+    if ($env:SSL_CERT_FILE -and (Test-Path -LiteralPath $env:SSL_CERT_FILE)) {
+        $CurlArgs += @("--cacert", $env:SSL_CERT_FILE)
+    }
+    $CurlArgs += @("-o", $Output, $Url)
+    & curl.exe @CurlArgs
     $CurlValid = ($LASTEXITCODE -eq 0) -and (Test-Path -LiteralPath $Output) -and
         ((Get-FileHash -Algorithm SHA256 -LiteralPath $Output).Hash -ieq $ExpectedSha256)
     if (-not $CurlValid -and (Get-Command gh -ErrorAction SilentlyContinue)) {
@@ -357,21 +362,41 @@ Write-Host "Release version verified: $ReleaseVersion (target: $($Workspace.Targ
 
 Assert-PureRustPackaging -RepoRoot $Root
 
-$NsisUrl = "https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip"
-Ensure-Download -Url $NsisUrl -Output $NsisZip -Repo "tauri-apps/binary-releases" -Tag "nsis-3.11" -Pattern "nsis-3.11.zip" -ExpectedSha256 $NsisZipSha256
-$ExtractRoot = Split-Path -Parent $NsisDir
-New-Item -ItemType Directory -Force -Path $ExtractRoot | Out-Null
-Expand-Archive -LiteralPath $NsisZip -DestinationPath $ExtractRoot -Force
-if (Test-Path -LiteralPath $NsisExe) {
-    $env:PATH = "$NsisDir;$env:PATH"
+$TauriNsisDir = Join-Path $env:LOCALAPPDATA "tauri\NSIS"
+$TauriNsisExe = Join-Path $TauriNsisDir "makensis.exe"
+$TauriNsisUtilsDll = Join-Path $TauriNsisDir "Plugins\x86-unicode\additional\nsis_tauri_utils.dll"
+$HasCachedTauriNsis = (Test-Path -LiteralPath $TauriNsisExe) -and
+    (Test-Path -LiteralPath $TauriNsisUtilsDll) -and
+    ((Get-FileHash -Algorithm SHA256 -LiteralPath $TauriNsisUtilsDll).Hash -ieq $NsisUtilsSha256)
+if ($HasCachedTauriNsis) {
+    $CachedNsisVersion = (& $TauriNsisExe /VERSION 2>$null | Out-String).Trim()
+    $HasCachedTauriNsis = ($LASTEXITCODE -eq 0) -and ($CachedNsisVersion -eq "v3.11")
 }
 
-$NsisUtilsUrl = "https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.5.3/nsis_tauri_utils.dll"
-Ensure-Download -Url $NsisUtilsUrl -Output $NsisUtilsDll -Repo "tauri-apps/nsis-tauri-utils" -Tag "nsis_tauri_utils-v0.5.3" -Pattern "nsis_tauri_utils.dll" -ExpectedSha256 $NsisUtilsSha256
+$MirrorRoutes = $null
+if ($HasCachedTauriNsis) {
+    Write-Host "Using verified cached Tauri NSIS v3.11 toolchain: $TauriNsisDir"
+    $env:PATH = "$TauriNsisDir;$env:PATH"
+    if (Test-Path -LiteralPath $NsisExe) {
+        $env:PATH = "$NsisDir;$env:PATH"
+    }
+} else {
+    $NsisUrl = "https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip"
+    Ensure-Download -Url $NsisUrl -Output $NsisZip -Repo "tauri-apps/binary-releases" -Tag "nsis-3.11" -Pattern "nsis-3.11.zip" -ExpectedSha256 $NsisZipSha256
+    $ExtractRoot = Split-Path -Parent $NsisDir
+    New-Item -ItemType Directory -Force -Path $ExtractRoot | Out-Null
+    Expand-Archive -LiteralPath $NsisZip -DestinationPath $ExtractRoot -Force
+    if (Test-Path -LiteralPath $NsisExe) {
+        $env:PATH = "$NsisDir;$env:PATH"
+    }
 
-$MirrorRoutes = @{
-    "/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip"                 = $NsisZip
-    "/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.5.3/nsis_tauri_utils.dll" = $NsisUtilsDll
+    $NsisUtilsUrl = "https://github.com/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.5.3/nsis_tauri_utils.dll"
+    Ensure-Download -Url $NsisUtilsUrl -Output $NsisUtilsDll -Repo "tauri-apps/nsis-tauri-utils" -Tag "nsis_tauri_utils-v0.5.3" -Pattern "nsis_tauri_utils.dll" -ExpectedSha256 $NsisUtilsSha256
+
+    $MirrorRoutes = @{
+        "/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip"                       = $NsisZip
+        "/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.5.3/nsis_tauri_utils.dll" = $NsisUtilsDll
+    }
 }
 
 $Mirror = $null
@@ -379,11 +404,13 @@ $LocationPushed = $false
 $HadMirrorEnvironment = Test-Path Env:TAURI_BUNDLER_TOOLS_GITHUB_MIRROR_TEMPLATE
 $PreviousMirrorEnvironment = $env:TAURI_BUNDLER_TOOLS_GITHUB_MIRROR_TEMPLATE
 try {
-    $Mirror = Start-LocalMirror -Routes $MirrorRoutes
-    $MirrorBase = $Mirror.BaseUrl
-    Assert-MirrorAsset -Url "$MirrorBase/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip" -ExpectedSha256 $NsisZipSha256 -ProbePath (Join-Path $env:TEMP "tauri-mirror-probe-$PID.zip")
-    Assert-MirrorAsset -Url "$MirrorBase/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.5.3/nsis_tauri_utils.dll" -ExpectedSha256 $NsisUtilsSha256 -ProbePath (Join-Path $env:TEMP "tauri-mirror-probe-$PID.dll")
-    $env:TAURI_BUNDLER_TOOLS_GITHUB_MIRROR_TEMPLATE = "$MirrorBase/<owner>/<repo>/releases/download/<version>/<asset>"
+    if ($MirrorRoutes) {
+        $Mirror = Start-LocalMirror -Routes $MirrorRoutes
+        $MirrorBase = $Mirror.BaseUrl
+        Assert-MirrorAsset -Url "$MirrorBase/tauri-apps/binary-releases/releases/download/nsis-3.11/nsis-3.11.zip" -ExpectedSha256 $NsisZipSha256 -ProbePath (Join-Path $env:TEMP "tauri-mirror-probe-$PID.zip")
+        Assert-MirrorAsset -Url "$MirrorBase/tauri-apps/nsis-tauri-utils/releases/download/nsis_tauri_utils-v0.5.3/nsis_tauri_utils.dll" -ExpectedSha256 $NsisUtilsSha256 -ProbePath (Join-Path $env:TEMP "tauri-mirror-probe-$PID.dll")
+        $env:TAURI_BUNDLER_TOOLS_GITHUB_MIRROR_TEMPLATE = "$MirrorBase/<owner>/<repo>/releases/download/<version>/<asset>"
+    }
 
     Push-Location $Root
     $LocationPushed = $true
