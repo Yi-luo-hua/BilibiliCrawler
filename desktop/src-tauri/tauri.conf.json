@@ -31,7 +31,6 @@
     "active": true,
     "targets": ["nsis"],
     "icon": ["icons/icon.png", "icons/icon.ico"],
-    "resources": ["resources/backend"],
     "windows": {
       "nsis": {
         "installMode": "currentUser",

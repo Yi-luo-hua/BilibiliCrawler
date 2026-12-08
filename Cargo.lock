@@ -329,7 +329,11 @@ name = "bilibilicrawler_desktop"
 version = "3.9.1"
 dependencies = [
  "base64 0.22.1",
+ "bilibili_crawler_analysis",
+ "bilibili_crawler_core",
+ "bilibili_crawler_service",
  "log",
+ "regex",
  "serde",
  "serde_json",
  "tauri",
@@ -339,6 +343,8 @@ dependencies = [
  "tauri-plugin-log",
  "tauri-plugin-opener",
  "tauri-plugin-process",
+ "tempfile",
+ "tokio",
  "windows-sys 0.61.2",
 ]
 

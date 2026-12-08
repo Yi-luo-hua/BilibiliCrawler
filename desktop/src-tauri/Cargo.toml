@@ -9,6 +9,9 @@ edition = "2021"
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+bilibili_crawler_core = { path = "../../crates/core" }
+bilibili_crawler_analysis = { path = "../../crates/analysis" }
+bilibili_crawler_service = { path = "../../crates/service" }
 tauri = { version = "2", features = ["image-png", "image-ico"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-fs = "2"
@@ -19,6 +22,12 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 log = "0.4"
 base64 = "0.22"
+regex = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "sync", "time", "macros"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }

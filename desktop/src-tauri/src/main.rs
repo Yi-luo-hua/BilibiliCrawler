@@ -1,27 +1,82 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use base64::Engine;
+use bilibilicrawler_desktop::backend::{
+    migrate_legacy_install_outputs, DesktopBackend, EventSink,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::Mutex;
-use std::thread;
+use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-#[cfg(windows)]
-use std::os::windows::process::CommandExt;
+struct TauriEventSink {
+    app: AppHandle,
+}
 
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x08000000;
-#[cfg(windows)]
-const DETACHED_PROCESS: u32 = 0x00000008;
+impl EventSink for TauriEventSink {
+    fn emit(&self, payload: Value) {
+        if let Err(err) = self.app.emit("sidecar-event", payload) {
+            log::warn!("failed to emit sidecar-event: {err}");
+        }
+    }
+}
 
-struct SidecarState {
-    child: Mutex<Option<Child>>,
-    stdin: Mutex<Option<ChildStdin>>,
+struct BackendState {
+    runtime: Option<tokio::runtime::Runtime>,
+    backend: Result<DesktopBackend, String>,
+}
+
+impl BackendState {
+    fn initialize(app: &AppHandle) -> Self {
+        let runtime = match tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .thread_name("bili-desktop-rt")
+            .build()
+        {
+            Ok(rt) => rt,
+            Err(err) => {
+                return Self {
+                    runtime: None,
+                    backend: Err(format!("无法启动异步运行时: {err}")),
+                };
+            }
+        };
+
+        let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink { app: app.clone() });
+        let backend = DesktopBackend::new(sink, runtime.handle().clone())
+            .map_err(|err| format!("初始化原生 Rust 后端引擎失败: {}", err.message));
+
+        Self {
+            runtime: Some(runtime),
+            backend,
+        }
+    }
+
+    fn dispatch(&self, request: Value) -> Result<(), String> {
+        match &self.backend {
+            Ok(backend) => backend.dispatch(request),
+            Err(err) => Err(err.clone()),
+        }
+    }
+
+    fn shutdown(&self) {
+        if let Ok(backend) = &self.backend {
+            backend.shutdown();
+        }
+    }
+}
+
+impl Drop for BackendState {
+    fn drop(&mut self) {
+        self.shutdown();
+        // Drop the backend (closing its dispatcher channel) before shutting down Tokio.
+        self.backend = Err("backend shut down".to_string());
+        if let Some(rt) = self.runtime.take() {
+            rt.shutdown_background();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -63,15 +118,6 @@ struct CustomModule {
     title: String,
     #[serde(default)]
     prompt: String,
-}
-
-impl SidecarState {
-    fn new() -> Self {
-        Self {
-            child: Mutex::new(None),
-            stdin: Mutex::new(None),
-        }
-    }
 }
 
 fn default_ui_config() -> UiConfig {
@@ -160,122 +206,8 @@ fn read_background_data_url(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn send_sidecar_request(
-    app: AppHandle,
-    state: State<SidecarState>,
-    request: Value,
-) -> Result<(), String> {
-    ensure_sidecar(&app, &state)?;
-    let mut stdin_guard = state.stdin.lock().map_err(|_| "sidecar stdin lock failed")?;
-    let stdin = stdin_guard
-        .as_mut()
-        .ok_or_else(|| "sidecar stdin is unavailable".to_string())?;
-    let line = serde_json::to_string(&request).map_err(|err| err.to_string())?;
-    stdin
-        .write_all(line.as_bytes())
-        .and_then(|_| stdin.write_all(b"\n"))
-        .and_then(|_| stdin.flush())
-        .map_err(|err| err.to_string())
-}
-
-fn ensure_sidecar(app: &AppHandle, state: &State<SidecarState>) -> Result<(), String> {
-    // Check if child process is still alive (not just Some)
-    let alive = state
-        .child
-        .lock()
-        .map_err(|_| "sidecar child lock failed")?
-        .as_mut()
-        .map(|child| child.try_wait().map(|status| status.is_none()).unwrap_or(false))
-        .unwrap_or(false);
-
-    if alive {
-        return Ok(());
-    }
-
-    // Process is dead or never started — clean up stale handles
-    if let Ok(mut guard) = state.child.lock() {
-        *guard = None;
-    }
-    if let Ok(mut guard) = state.stdin.lock() {
-        *guard = None;
-    }
-
-    let sidecar = resolve_sidecar_path(app)?;
-    let mut command = if sidecar.extension().and_then(|ext| ext.to_str()) == Some("py") {
-        let mut cmd = Command::new("python");
-        cmd.arg(sidecar);
-        cmd
-    } else {
-        Command::new(sidecar)
-    };
-    command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-    #[cfg(windows)]
-    command.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-    let mut child = command.spawn().map_err(|err| format!("failed to start sidecar: {err}"))?;
-    let stdout = child.stdout.take().ok_or("sidecar stdout unavailable")?;
-    let stderr = child.stderr.take().ok_or("sidecar stderr unavailable")?;
-    let stdin = child.stdin.take().ok_or("sidecar stdin unavailable")?;
-
-    let out_app = app.clone();
-    thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().flatten() {
-            match serde_json::from_str::<Value>(&line) {
-                Ok(value) => {
-                    let _ = out_app.emit("sidecar-event", value);
-                }
-                Err(_) => {
-                    let _ = out_app.emit(
-                        "sidecar-event",
-                        serde_json::json!({"kind":"event","event":"log","message":line}),
-                    );
-                }
-            }
-        }
-    });
-
-    let err_app = app.clone();
-    thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().flatten() {
-            let _ = err_app.emit(
-                "sidecar-event",
-                serde_json::json!({"kind":"event","event":"log","message":line}),
-            );
-        }
-    });
-
-    *state.stdin.lock().map_err(|_| "sidecar stdin lock failed")? = Some(stdin);
-    *state.child.lock().map_err(|_| "sidecar child lock failed")? = Some(child);
-    Ok(())
-}
-
-fn resolve_sidecar_path(app: &AppHandle) -> Result<PathBuf, String> {
-    let mut candidates = Vec::new();
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let source_sidecar = manifest_dir
-        .parent()
-        .and_then(|desktop| desktop.parent())
-        .map(|repo_root| repo_root.join("backend").join("sidecar.py"));
-
-    #[cfg(debug_assertions)]
-    if let Some(path) = source_sidecar.as_ref() {
-        candidates.push(path.clone());
-    }
-
-    if let Ok(resource_dir) = app.path().resource_dir() {
-        candidates.push(resource_dir.join("resources").join("backend").join("sidecar").join("sidecar.exe"));
-        candidates.push(resource_dir.join("backend").join("sidecar").join("sidecar.exe"));
-        candidates.push(resource_dir.join("backend").join("sidecar.exe"));
-    }
-
-    #[cfg(not(debug_assertions))]
-    if let Some(path) = source_sidecar.as_ref() {
-        candidates.push(path.clone());
-    }
-
-    candidates
-        .into_iter()
-        .find(|path| path.exists())
-        .ok_or_else(|| "sidecar executable or backend/sidecar.py was not found".to_string())
+fn send_sidecar_request(state: State<BackendState>, request: Value) -> Result<(), String> {
+    state.dispatch(request)
 }
 
 fn read_ui_config_from_disk() -> Result<UiConfig, String> {
@@ -520,7 +452,18 @@ fn main() {
         .plugin(tauri_plugin_log::Builder::new().build())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_process::init())
-        .manage(SidecarState::new())
+        .setup(|app| {
+            // Migrate any pre-v3.3 legacy PyInstaller outputs before starting the backend.
+            let exe_dir = std::env::current_exe()
+                .ok()
+                .and_then(|path| path.parent().map(Path::to_path_buf));
+            let resource_dir = app.path().resource_dir().ok();
+            migrate_legacy_install_outputs(exe_dir.as_deref(), resource_dir.as_deref());
+
+            let backend_state = BackendState::initialize(app.handle());
+            app.manage(backend_state);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             send_sidecar_request,
             read_ui_config,
@@ -533,12 +476,8 @@ fn main() {
         ])
         .on_window_event(|window, event| {
             if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                if let Some(state) = window.try_state::<SidecarState>() {
-                    if let Ok(mut child_guard) = state.child.lock() {
-                        if let Some(child) = child_guard.as_mut() {
-                            let _ = child.kill();
-                        }
-                    }
+                if let Some(state) = window.try_state::<BackendState>() {
+                    state.shutdown();
                 }
             }
         })
