@@ -24,7 +24,7 @@ export function RightPanel({ summary, running, loggedIn, logs, statCards, progre
           <span className={running ? "pulse-dot" : "idle-dot"} />
           <div>
             <strong>{summary}</strong>
-            <p>{running ? "后台 sidecar 正在执行任务" : "可以启动新的爬取任务"}</p>
+            <p>{running ? "后端引擎正在执行任务" : "可以启动新的爬取任务"}</p>
           </div>
         </div>
         <div className="login-state">

@@ -19,7 +19,7 @@ export const isTauri = () => "__TAURI_INTERNALS__" in window;
 const sidecarClient = new SidecarClient(async (request) => {
   if (!isTauri()) {
     throw new Error(
-      "浏览器预览无法运行 Python sidecar，请使用 Tauri 桌面窗口启动任务。",
+      "浏览器预览无法运行后端引擎，请使用 Tauri 桌面窗口启动任务。",
     );
   }
   await invoke("send_sidecar_request", { request });

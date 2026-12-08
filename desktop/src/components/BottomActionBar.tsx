@@ -18,7 +18,7 @@ export function BottomActionBar({ mode, running, stopping, canExport, onStart, o
     <footer className="action-bar">
       <div>
         <strong>{mode === "comments" ? "评论任务" : mode === "dynamics" ? "动态任务" : isAnalysis ? "分析任务" : "界面设置"}</strong>
-        <span>{disabled ? "设置页不运行爬取任务" : isAnalysis ? "分析报告会通过 Python sidecar 写入本地文件" : "CSV 会通过 Python sidecar 写入本地文件"}</span>
+        <span>{disabled ? "设置页不运行爬取任务" : isAnalysis ? "分析报告会通过后端引擎写入本地文件" : "CSV 会通过后端引擎写入本地文件"}</span>
       </div>
       {!disabled && (
         <div className="action-buttons">

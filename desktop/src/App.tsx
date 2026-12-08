@@ -24,6 +24,7 @@ import {
   normalizeCustomModules,
 } from "./lib/analysisCharts";
 import { parseDynamicTarget } from "./lib/dynamicTarget";
+import { normalizeQrImageSrc } from "./lib/qr";
 import {
   chooseCsvPath,
   chooseSavePath,
@@ -111,6 +112,7 @@ export function App() {
   const stats = statsByMode[mode] || {};
   const [backgroundDataUrl, setBackgroundDataUrl] = useState("");
   const [qrImage, setQrImage] = useState<string>("");
+  const [qrUrl, setQrUrl] = useState<string>("");
   const [showQr, setShowQr] = useState(false);
   const [hasComments, setHasComments] = useState(false);
   const [hasDynamics, setHasDynamics] = useState(false);
@@ -176,7 +178,7 @@ export function App() {
           setLoggedIn(response.logged_in);
         if (response.task_running) dispatchTask({ type: "session.running" });
       })
-      .catch((error) => pushLog(`连接 Python sidecar 失败：${String(error)}`));
+      .catch((error) => pushLog(`连接后端引擎失败：${String(error)}`));
     return () => {
       disposed = true;
       cleanup?.();
@@ -230,7 +232,7 @@ export function App() {
   function handleSidecarEvent(event: SidecarBroadcastEvent) {
     switch (event.event) {
       case "ready":
-        pushLog("Python sidecar 已连接");
+        pushLog("后端引擎已连接");
         break;
       case "log":
         if (event.message) pushLog(event.message);
@@ -331,15 +333,21 @@ export function App() {
         toast.error(event.message || "任务失败");
         if (event.message) pushLog(`错误：${event.message}`);
         break;
-      case "qr":
-        if (event.image) {
-          setQrImage(event.image);
+      case "qr": {
+        const src = normalizeQrImageSrc(event.image);
+        const url = typeof event.url === "string" ? event.url.trim() : "";
+        if (src || url) {
+          setQrImage(src);
+          setQrUrl(url);
           setShowQr(true);
         }
         break;
+      }
       case "login.success":
         setLoggedIn(true);
         setShowQr(false);
+        setQrImage("");
+        setQrUrl("");
         toast.success("扫码登录成功");
         break;
     }
@@ -353,7 +361,7 @@ export function App() {
     };
     if (!isTauri()) {
       const message =
-        "浏览器预览无法运行 Python sidecar，请使用 Tauri 桌面窗口启动任务。";
+        "浏览器预览无法运行后端引擎，请使用 Tauri 桌面窗口启动任务。";
       setLogs([message]);
       resetStartState();
       toast.error(message);
@@ -508,11 +516,13 @@ export function App() {
   async function openQrLogin() {
     setShowQr(true);
     setQrImage("");
+    setQrUrl("");
     await sendSidecar("qr.login.start");
   }
 
   function closeQrLogin() {
     setShowQr(false);
+    setQrUrl("");
     sendSidecar("qr.login.cancel").catch(() => undefined);
   }
 
@@ -645,7 +655,12 @@ export function App() {
               </div>
             </div>
             {qrImage ? (
-              <img src={qrImage} alt="Bilibili 登录二维码" />
+              <img src={qrImage} alt="Bilibili 登录二维码" title={qrUrl || undefined} />
+            ) : qrUrl ? (
+              <div className="qr-url-fallback">
+                <span>请使用 Bilibili 客户端扫码或访问以下登录链接：</span>
+                <code>{qrUrl}</code>
+              </div>
             ) : (
               <Loader2 className="spin" size={54} />
             )}

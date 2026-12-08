@@ -1009,6 +1009,42 @@ button {
   min-height: 380px;
   padding: 8px 0 16px;
 }
+.word-cloud-stage {
+  position: relative;
+  width: 100%;
+  min-height: 380px;
+  aspect-ratio: 1400 / 760;
+  border: 1px solid color-mix(in srgb, var(--line) 72%, transparent);
+  border-radius: 18px;
+  background: #ffffff;
+  overflow: hidden;
+}
+.word-cloud-svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+  user-select: none;
+}
+.word-cloud-word {
+  cursor: pointer;
+  transition: opacity 150ms ease;
+}
+.word-cloud-word:focus {
+  outline: none;
+}
+.word-cloud-svg.has-hover .word-cloud-word {
+  opacity: 0.42;
+}
+.word-cloud-svg.has-hover .word-cloud-word.active {
+  opacity: 1;
+}
+.word-cloud-tooltip {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  pointer-events: none;
+  z-index: 2;
+}
 .word-cloud-image {
   display: block;
   width: 100%;
@@ -1442,11 +1478,30 @@ button:disabled {
   color: var(--muted);
 }
 .qr-modal img {
+  display: block;
   width: 230px;
   height: 230px;
   margin: 22px auto;
   border-radius: 16px;
   background: white;
+  object-fit: contain;
+}
+.qr-url-fallback {
+  margin: 22px auto;
+  padding: 14px;
+  border-radius: 14px;
+  border: 1px solid var(--line);
+  background: var(--glass-control-soft);
+  text-align: left;
+  font-size: 13px;
+  color: var(--muted);
+}
+.qr-url-fallback code {
+  display: block;
+  margin-top: 8px;
+  word-break: break-all;
+  color: var(--text);
+  font-size: 12px;
 }
 .spin {
   margin: 90px auto;

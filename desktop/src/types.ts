@@ -169,6 +169,8 @@ export interface SidecarBroadcastEvent {
   status?: "running" | "stopping" | "idle";
   percent?: number;
   image?: string;
+  url?: string;
+  key?: string;
   count?: number;
   stats?: Stats;
   result?: AnalysisResult;

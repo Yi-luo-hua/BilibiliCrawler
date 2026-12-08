@@ -40,7 +40,7 @@ const fileNameByKey: Record<Exclude<AnalysisChartKey, "deep_analysis">, string> 
   time_trend: "time-trend.svg",
   level_distribution: "level-distribution.svg",
   region_map: "region-map.svg",
-  word_cloud: "word-cloud.png"
+  word_cloud: "word-cloud.svg"
 };
 
 export const CHINA_REGION_ID_BY_NAME: Record<string, string> = {
@@ -244,21 +244,32 @@ export async function buildAnalysisChartAssets(result: AnalysisResult): Promise<
     if (key === "deep_analysis" || isCustomModuleKey(key)) continue;
     if (key === "word_cloud") {
       if (result.word_cloud_image_path) {
+        const isSvgPath = result.word_cloud_image_path.toLowerCase().endsWith(".svg");
         assets.push({
           key,
-          filename: fileNameByKey[key],
+          filename: isSvgPath ? "word-cloud.svg" : "word-cloud.png",
           title: chartTitleByKey[key],
           file_path: result.word_cloud_image_path,
-          mime_type: "image/png"
+          mime_type: isSvgPath ? "image/svg+xml" : "image/png"
         });
       } else if (result.word_cloud_image?.startsWith("data:image/png;base64,")) {
         assets.push({
           key,
-          filename: fileNameByKey[key],
+          filename: "word-cloud.png",
           title: chartTitleByKey[key],
           data_url: result.word_cloud_image,
           mime_type: "image/png"
         });
+      } else {
+        const svg = buildWordCloudExportSvg(chartTitleByKey[key], result.word_counts, result.word_cloud_image);
+        if (svg) {
+          assets.push({
+            key,
+            filename: fileNameByKey[key],
+            title: chartTitleByKey[key],
+            svg
+          });
+        }
       }
       continue;
     }
@@ -500,6 +511,467 @@ function mapSvg(title: string, regionCounts: ChartDatum[], overseasCounts: Chart
 
 function emptySvg(title: string) {
   return wrapSvg(title, 620, 220, `<text x="28" y="112" font-family="Arial, 'Microsoft YaHei', sans-serif" font-size="15" fill="${muted}">暂无可导出的图表数据</text>`);
+}
+
+/** CARTO Prism 11-color palette, matching the original wordcloud styling. */
+export const WORD_CLOUD_PALETTE = [
+  "#5F4690",
+  "#1D6996",
+  "#38A6A5",
+  "#0F8554",
+  "#73AF48",
+  "#EDAD08",
+  "#E17C05",
+  "#CC503E",
+  "#94346E",
+  "#6F4070",
+  "#994E95",
+] as const;
+
+export const WORD_CLOUD_FONT_FAMILY =
+  "'Microsoft YaHei', 'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC', 'Segoe UI', Arial, sans-serif";
+
+export const WORD_CLOUD_DEFAULT_WIDTH = 1120;
+export const WORD_CLOUD_DEFAULT_HEIGHT = 608;
+
+export interface WordCloudEntry {
+  name: string;
+  value: number;
+}
+
+export interface WordCloudBox {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+}
+
+export interface PlacedWord {
+  text: string;
+  value: number;
+  rank: number;
+  share: number;
+  fontSize: number;
+  fontWeight: number;
+  color: string;
+  x: number;
+  y: number;
+  rotate: 0 | -90;
+  box: WordCloudBox;
+}
+
+export interface WordCloudLayoutOptions {
+  width?: number;
+  height?: number;
+  padding?: number;
+  maxWords?: number;
+  minFontSize?: number;
+  maxFontSize?: number;
+  seed?: number;
+  colorSeed?: number;
+  preferHorizontal?: number;
+}
+
+export interface WordCloudLayout {
+  width: number;
+  height: number;
+  totalValue: number;
+  totalWords: number;
+  words: PlacedWord[];
+}
+
+export function normalizeWordCloudData(
+  data: readonly ChartDatum[] | undefined,
+  maxWords = 100,
+): WordCloudEntry[] {
+  if (!Array.isArray(data) || maxWords <= 0) return [];
+  const merged = new Map<string, number>();
+  for (const item of data) {
+    if (!item) continue;
+    const name = String(item.name ?? "").trim();
+    const value = numberValue(item);
+    if (!name || value <= 0) continue;
+    merged.set(name, (merged.get(name) ?? 0) + value);
+  }
+  return Array.from(merged.entries(), ([name, value]) => ({ name, value }))
+    .sort((a, b) => {
+      if (b.value !== a.value) return b.value - a.value;
+      if (a.name < b.name) return -1;
+      if (a.name > b.name) return 1;
+      return 0;
+    })
+    .slice(0, maxWords);
+}
+
+/** Deterministic PRNG (Mulberry32) so identical word frequencies always
+ * produce identical coordinates and colors across renders and exports. */
+function createWordCloudRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** Conservative glyph advance in em units, tuned for mixed CJK + Latin + emoji
+ * so bounding boxes never visually collide across platforms or SVG viewers. */
+export function estimateTextEmWidth(text: string): number {
+  let em = 0;
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code === 0x20 || code === 0x09) {
+      em += 0.34;
+    } else if (code > 0xffff || (code >= 0x2600 && code <= 0x27bf)) {
+      em += 1.15;
+    } else if (isWideGlyph(code)) {
+      em += 1.04;
+    } else if (
+      code === 0x69 ||
+      code === 0x6c ||
+      code === 0x49 ||
+      code === 0x31 ||
+      code === 0x7c ||
+      code === 0x21 ||
+      code === 0x2e ||
+      code === 0x2c ||
+      code === 0x3b ||
+      code === 0x3a ||
+      code === 0x27 ||
+      code === 0x28 ||
+      code === 0x29 ||
+      code === 0x5b ||
+      code === 0x5d
+    ) {
+      em += 0.38;
+    } else if (
+      code === 0x4d ||
+      code === 0x57 ||
+      code === 0x6d ||
+      code === 0x77 ||
+      code === 0x40 ||
+      code === 0x25
+    ) {
+      em += 0.88;
+    } else if (code >= 0x41 && code <= 0x5a) {
+      em += 0.72;
+    } else {
+      em += 0.62;
+    }
+  }
+  return Math.max(em, 0.75);
+}
+
+function isWideGlyph(code: number): boolean {
+  return (
+    (code >= 0x2e80 && code <= 0x303f) ||
+    (code >= 0x3040 && code <= 0x33ff) ||
+    (code >= 0x3400 && code <= 0x4dbf) ||
+    (code >= 0x4e00 && code <= 0x9fff) ||
+    (code >= 0xac00 && code <= 0xd7af) ||
+    (code >= 0xf900 && code <= 0xfaff) ||
+    (code >= 0xfe30 && code <= 0xfe6f) ||
+    (code >= 0xff00 && code <= 0xff60) ||
+    (code >= 0xffe0 && code <= 0xffe6)
+  );
+}
+
+export function estimateWordBox(
+  text: string,
+  fontSize: number,
+  fontWeight: number,
+  rotate: 0 | -90,
+): { width: number; height: number } {
+  const weightScale = fontWeight >= 700 ? 1.06 : 1.02;
+  const padX = Math.max(4, fontSize * 0.12);
+  const padY = Math.max(3, fontSize * 0.1);
+  const horizontalWidth = estimateTextEmWidth(text) * fontSize * weightScale + padX * 2;
+  const horizontalHeight = fontSize * 1.18 + padY * 2;
+  if (rotate === -90) {
+    return { width: horizontalHeight, height: horizontalWidth };
+  }
+  return { width: horizontalWidth, height: horizontalHeight };
+}
+
+export function boxesOverlap(a: WordCloudBox, b: WordCloudBox): boolean {
+  return !(a.x2 <= b.x1 || a.x1 >= b.x2 || a.y2 <= b.y1 || a.y1 >= b.y2);
+}
+
+export function layoutWordCloud(
+  data: readonly ChartDatum[] | undefined,
+  options: WordCloudLayoutOptions = {},
+): WordCloudLayout {
+  const width = Math.max(240, Math.round(options.width ?? WORD_CLOUD_DEFAULT_WIDTH));
+  const height = Math.max(160, Math.round(options.height ?? WORD_CLOUD_DEFAULT_HEIGHT));
+  const padding = Math.max(8, Math.round(options.padding ?? Math.min(width, height) * 0.035));
+  const maxWords = Math.max(1, options.maxWords ?? 100);
+  const preferHorizontal = options.preferHorizontal ?? 0.78;
+
+  const entries = normalizeWordCloudData(data, maxWords);
+  const totalValue = entries.reduce((sum, item) => sum + item.value, 0);
+  if (!entries.length) {
+    return { width, height, totalValue: 0, totalWords: 0, words: [] };
+  }
+
+  const innerWidth = width - padding * 2;
+  const innerHeight = height - padding * 2;
+  const scaleFactor = Math.min(width / WORD_CLOUD_DEFAULT_WIDTH, height / WORD_CLOUD_DEFAULT_HEIGHT);
+  const minFont = Math.max(11, Math.round(options.minFontSize ?? 15 * scaleFactor));
+  const maxFont = Math.max(
+    minFont + 12,
+    Math.round(options.maxFontSize ?? Math.min(84 * scaleFactor, innerHeight * 0.18)),
+  );
+
+  const layoutRng = createWordCloudRng(options.seed ?? 42);
+  const colorRng = createWordCloudRng(options.colorSeed ?? 0);
+
+  const minVal = entries[entries.length - 1].value;
+  const maxVal = entries[0].value;
+  const sqrtMin = Math.sqrt(minVal);
+  const sqrtMax = Math.sqrt(maxVal);
+  const sqrtSpan = sqrtMax - sqrtMin;
+
+  const cx = width / 2;
+  const cy = height / 2;
+  const aspect = innerWidth / Math.max(1, innerHeight);
+  const maxRadius = Math.hypot(innerWidth / (2 * aspect), innerHeight / 2) + 24;
+
+  const placed: PlacedWord[] = [];
+  let prevColorIndex = -1;
+
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
+    const rankNorm = entries.length === 1 ? 0.85 : 1 - index / (entries.length - 1);
+    const freqNorm = sqrtSpan > 0 ? (Math.sqrt(entry.value) - sqrtMin) / sqrtSpan : rankNorm;
+    const weight = 0.62 * freqNorm + 0.38 * rankNorm;
+
+    const rawFontSize = Math.round(minFont + weight * (maxFont - minFont));
+    const fontWeight = weight >= 0.55 ? 700 : weight >= 0.25 ? 600 : 500;
+    const emWidth = estimateTextEmWidth(entry.name);
+
+    const maxFittingHorizontal = Math.floor(
+      (innerWidth * 0.86) / (emWidth * (fontWeight >= 700 ? 1.06 : 1.02) + 0.24),
+    );
+    const fontSize = Math.max(minFont, Math.min(rawFontSize, maxFittingHorizontal));
+
+    const canRotate = index >= 3 && emWidth <= 6.2;
+    const primaryRotate: 0 | -90 = canRotate && layoutRng() > preferHorizontal ? -90 : 0;
+    const orientations: Array<0 | -90> = primaryRotate === -90 ? [-90, 0] : [0];
+
+    const angleOffset = layoutRng() * Math.PI * 2;
+    const jitterX = index === 0 ? 0 : (layoutRng() - 0.5) * innerWidth * 0.08;
+    const jitterY = index === 0 ? 0 : (layoutRng() - 0.5) * innerHeight * 0.08;
+
+    let placement: { x: number; y: number; rotate: 0 | -90; box: WordCloudBox; fontSize: number } | null = null;
+
+    for (let shrinkAttempt = 0; shrinkAttempt < 4 && !placement; shrinkAttempt += 1) {
+      const candidateFont = shrinkAttempt === 0
+        ? fontSize
+        : Math.max(10, Math.round(fontSize * Math.pow(0.84, shrinkAttempt)));
+
+      for (const rotate of orientations) {
+        const dims = estimateWordBox(entry.name, candidateFont, fontWeight, rotate);
+        if (dims.width > innerWidth || dims.height > innerHeight) continue;
+
+        const found = findWordCloudSpiralPosition(
+          cx + jitterX,
+          cy + jitterY,
+          dims.width,
+          dims.height,
+          angleOffset,
+          aspect,
+          maxRadius,
+          padding,
+          width - padding,
+          padding,
+          height - padding,
+          placed,
+        );
+        if (found) {
+          placement = {
+            x: found.x,
+            y: found.y,
+            rotate,
+            box: found.box,
+            fontSize: candidateFont,
+          };
+          break;
+        }
+      }
+    }
+
+    if (placement) {
+      let colorIndex = Math.floor(colorRng() * WORD_CLOUD_PALETTE.length);
+      if (colorIndex === prevColorIndex) {
+        colorIndex = (colorIndex + 1 + Math.floor(colorRng() * (WORD_CLOUD_PALETTE.length - 1))) % WORD_CLOUD_PALETTE.length;
+      }
+      prevColorIndex = colorIndex;
+      placed.push({
+        text: entry.name,
+        value: entry.value,
+        rank: index + 1,
+        share: totalValue > 0 ? entry.value / totalValue : 0,
+        fontSize: placement.fontSize,
+        fontWeight,
+        color: WORD_CLOUD_PALETTE[colorIndex],
+        x: roundCoord(placement.x),
+        y: roundCoord(placement.y),
+        rotate: placement.rotate,
+        box: placement.box,
+      });
+    }
+  }
+
+  centerPlacedWords(placed, width, height, padding);
+
+  return {
+    width,
+    height,
+    totalValue,
+    totalWords: entries.length,
+    words: placed,
+  };
+}
+
+function findWordCloudSpiralPosition(
+  startX: number,
+  startY: number,
+  boxWidth: number,
+  boxHeight: number,
+  angleOffset: number,
+  aspect: number,
+  maxRadius: number,
+  minX: number,
+  maxX: number,
+  minY: number,
+  maxY: number,
+  placed: readonly PlacedWord[],
+): { x: number; y: number; box: WordCloudBox } | null {
+  const halfW = boxWidth / 2;
+  const halfH = boxHeight / 2;
+  const radialStep = 2.6;
+  const thetaStep = 0.24;
+  const maxSteps = 1400;
+
+  for (let step = 0; step < maxSteps; step += 1) {
+    const theta = step * thetaStep;
+    const radius = radialStep * theta;
+    if (radius > maxRadius) break;
+    const angle = angleOffset + theta;
+    const x = startX + aspect * radius * Math.cos(angle);
+    const y = startY + radius * Math.sin(angle);
+    const x1 = x - halfW;
+    const x2 = x + halfW;
+    const y1 = y - halfH;
+    const y2 = y + halfH;
+    if (x1 < minX || x2 > maxX || y1 < minY || y2 > maxY) continue;
+
+    const candidate: WordCloudBox = { x1, y1, x2, y2 };
+    let collides = false;
+    for (let i = 0; i < placed.length; i += 1) {
+      if (boxesOverlap(candidate, placed[i].box)) {
+        collides = true;
+        break;
+      }
+    }
+    if (!collides) {
+      return { x, y, box: candidate };
+    }
+  }
+  return null;
+}
+
+function centerPlacedWords(
+  words: PlacedWord[],
+  width: number,
+  height: number,
+  padding: number,
+): void {
+  if (!words.length) return;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const word of words) {
+    if (word.box.x1 < minX) minX = word.box.x1;
+    if (word.box.y1 < minY) minY = word.box.y1;
+    if (word.box.x2 > maxX) maxX = word.box.x2;
+    if (word.box.y2 > maxY) maxY = word.box.y2;
+  }
+  const desiredDx = width / 2 - (minX + maxX) / 2;
+  const desiredDy = height / 2 - (minY + maxY) / 2;
+  const dx = Math.max(padding - minX, Math.min(width - padding - maxX, desiredDx));
+  const dy = Math.max(padding - minY, Math.min(height - padding - maxY, desiredDy));
+  if (Math.abs(dx) < 0.5 && Math.abs(dy) < 0.5) return;
+
+  for (const word of words) {
+    word.x = roundCoord(word.x + dx);
+    word.y = roundCoord(word.y + dy);
+    word.box = {
+      x1: word.box.x1 + dx,
+      y1: word.box.y1 + dy,
+      x2: word.box.x2 + dx,
+      y2: word.box.y2 + dy,
+    };
+  }
+}
+
+export function renderWordCloudSvgNodes(layout: WordCloudLayout): string {
+  return layout.words
+    .map((word) => {
+      const transform = word.rotate !== 0 ? ` transform="rotate(${word.rotate} ${word.x} ${word.y})"` : "";
+      const title = `${word.text}：${word.value} 次`;
+      return `<text x="${word.x}" y="${word.y}"${transform} text-anchor="middle" dominant-baseline="central" font-family="${escapeXml(WORD_CLOUD_FONT_FAMILY)}" font-size="${word.fontSize}" font-weight="${word.fontWeight}" fill="${word.color}"><title>${escapeXml(title)}</title>${escapeXml(word.text)}</text>`;
+    })
+    .join("");
+}
+
+export function wordCloudSvg(title: string, data: readonly ChartDatum[] | undefined): string {
+  const layout = layoutWordCloud(data, { width: 872, height: 450, padding: 14 });
+  if (!layout.words.length) return emptySvg(title);
+  const content = `<g transform="translate(24 68)">${renderWordCloudSvgNodes(layout)}</g>`;
+  return wrapSvg(title, 920, 540, content, `共 ${layout.totalWords} 个高频词`);
+}
+
+function buildWordCloudExportSvg(
+  title: string,
+  wordCounts: readonly ChartDatum[] | undefined,
+  legacyImage?: string,
+): string {
+  const normalized = normalizeWordCloudData(wordCounts);
+  if (normalized.length > 0) {
+    return wordCloudSvg(title, wordCounts);
+  }
+  const decodedSvg = decodeSvgDataUrl(legacyImage);
+  if (decodedSvg) return decodedSvg;
+  return emptySvg(title);
+}
+
+function decodeSvgDataUrl(value: string | undefined): string {
+  if (!value || !value.startsWith("data:image/svg+xml")) return "";
+  const comma = value.indexOf(",");
+  if (comma === -1) return "";
+  const header = value.slice(0, comma).toLowerCase();
+  const body = value.slice(comma + 1);
+  if (!body) return "";
+  try {
+    let svg = "";
+    if (header.includes(";base64")) {
+      const binary = atob(body);
+      const bytes = Uint8Array.from(binary, (char) => char.charCodeAt(0));
+      svg = new TextDecoder("utf-8").decode(bytes);
+    } else {
+      svg = decodeURIComponent(body);
+    }
+    return svg.trimStart().startsWith("<svg") ? svg : "";
+  } catch {
+    return "";
+  }
+}
+
+function roundCoord(value: number) {
+  return Math.round(value * 10) / 10;
 }
 
 function normalizeData(data: ChartDatum[] | undefined) {

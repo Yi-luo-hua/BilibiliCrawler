@@ -55,3 +55,63 @@ test("time trend export preserves every day and early peaks across months", asyn
   assert.equal(lines[1][0], "56,172");
   assert.ok(asset.svg!.includes(days[0].name));
 });
+
+test("word cloud export generates word-cloud.svg directly from word_counts when backend PNG is absent", async () => {
+  const result = {
+    meta: { source: "comments", chart_keys: ["word_cloud"] },
+    word_counts: [
+      { name: "画质", value: 120 },
+      { name: "剧情<精彩>", value: 85 },
+      { name: "配乐", value: 60 },
+      { name: "节奏", value: 42 },
+      { name: "Bilibili", value: 30 },
+    ],
+  } as AnalysisResult;
+  const [asset] = await buildAnalysisChartAssets(result);
+  assert.equal(asset.key, "word_cloud");
+  assert.equal(asset.filename, "word-cloud.svg");
+  assert.equal(asset.title, "词云图");
+  assert.ok(asset.svg?.startsWith("<svg "));
+  assert.ok(asset.svg!.includes("画质"));
+  assert.ok(asset.svg!.includes("剧情&lt;精彩&gt;"));
+  assert.ok(asset.svg!.includes("<title>画质：120 次</title>"));
+});
+
+test("word cloud export preserves legacy backend PNG assets when provided", async () => {
+  const pngDataUrl = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1sAAAAASUVORK5CYII=";
+  const fromDataUrl = await buildAnalysisChartAssets({
+    meta: { source: "comments", chart_keys: ["word_cloud"] },
+    word_counts: [{ name: "测试", value: 10 }],
+    word_cloud_image: pngDataUrl,
+  } as AnalysisResult);
+  assert.equal(fromDataUrl[0].filename, "word-cloud.png");
+  assert.equal(fromDataUrl[0].data_url, pngDataUrl);
+  assert.equal(fromDataUrl[0].mime_type, "image/png");
+
+  const fromPath = await buildAnalysisChartAssets({
+    meta: { source: "comments", chart_keys: ["word_cloud"] },
+    word_counts: [{ name: "测试", value: 10 }],
+    word_cloud_image_path: "/tmp/word_cloud.png",
+  } as AnalysisResult);
+  assert.equal(fromPath[0].filename, "word-cloud.png");
+  assert.equal(fromPath[0].file_path, "/tmp/word_cloud.png");
+});
+
+test("word cloud export falls back to SVG data URL or empty SVG when word_counts is empty", async () => {
+  const rawSvg = '<svg xmlns="http://www.w3.org/2000/svg" width="100" height="50"><text x="10" y="20">词云</text></svg>';
+  const svgDataUrl = `data:image/svg+xml;base64,${Buffer.from(rawSvg, "utf8").toString("base64")}`;
+  const fromSvgDataUrl = await buildAnalysisChartAssets({
+    meta: { source: "comments", chart_keys: ["word_cloud"] },
+    word_counts: [],
+    word_cloud_image: svgDataUrl,
+  } as AnalysisResult);
+  assert.equal(fromSvgDataUrl[0].filename, "word-cloud.svg");
+  assert.equal(fromSvgDataUrl[0].svg, rawSvg);
+
+  const empty = await buildAnalysisChartAssets({
+    meta: { source: "comments", chart_keys: ["word_cloud"] },
+    word_counts: [],
+  } as AnalysisResult);
+  assert.equal(empty[0].filename, "word-cloud.svg");
+  assert.ok(empty[0].svg?.includes("暂无可导出的图表数据"));
+});
