@@ -1,5 +1,6 @@
 //! Shared domain types, service models, caller policies, and error types.
 
+use crate::platform::Platform;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -561,6 +562,12 @@ pub struct TargetInfo {
     pub owner: String,
     #[serde(default)]
     pub pubdate: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<Platform>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_url: Option<String>,
 }
 
 /// Summary statistics computed over crawled comments.
