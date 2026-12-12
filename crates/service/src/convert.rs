@@ -4,12 +4,22 @@
 use std::collections::HashSet;
 
 use bilibili_crawler_analysis::types::{
-    ChartAssetRef, CommentInput, CustomAnalysisModule, DynamicInput, LlmConfig, QuoteSourceRecord,
+    AnalysisPlatform, ChartAssetRef, CommentInput, CustomAnalysisModule, DynamicInput, LlmConfig,
+    QuoteSourceRecord,
 };
 use bilibili_crawler_core::credentials::LlmCredentials;
 use bilibili_crawler_core::models::{Comment, Dynamic, ErrorCode};
+use bilibili_crawler_core::platform::Platform;
 use chrono::{Local, TimeZone};
 use serde_json::Value;
+
+/// Map core [`Platform`] into analysis [`AnalysisPlatform`].
+pub fn platform_to_analysis(platform: Platform) -> AnalysisPlatform {
+    match platform {
+        Platform::Bilibili => AnalysisPlatform::Bilibili,
+        Platform::Douyin => AnalysisPlatform::Douyin,
+    }
+}
 
 /// Convert a single core [`Comment`] into an analysis [`CommentInput`].
 pub fn comment_to_input(comment: &Comment) -> CommentInput {
@@ -27,9 +37,40 @@ pub fn comment_to_input(comment: &Comment) -> CommentInput {
     }
 }
 
+/// Convert a single core [`Comment`] into a platform-aware analysis [`CommentInput`].
+pub fn comment_to_input_for(platform: Platform, comment: &Comment) -> CommentInput {
+    match platform {
+        Platform::Bilibili => comment_to_input(comment),
+        Platform::Douyin => CommentInput {
+            comment_id: Value::String(comment.comment_id.to_string()),
+            is_reply: comment.is_reply,
+            username: Value::String(comment.username.clone()),
+            user_level: if !platform.supports_user_level() || comment.user_level <= 0 {
+                Value::Null
+            } else {
+                Value::from(comment.user_level)
+            },
+            content: Value::String(comment.content.clone()),
+            like_count: Value::from(comment.like_count),
+            reply_count: Value::from(comment.reply_count),
+            ctime: Value::from(comment.ctime),
+            ctime_text: Value::String(comment.ctime_text.clone()),
+            ip_location: Value::String(comment.ip_location.clone()),
+        },
+    }
+}
+
 /// Convert a slice of core [`Comment`] records into analysis [`CommentInput`] records.
 pub fn comments_to_inputs(comments: &[Comment]) -> Vec<CommentInput> {
     comments.iter().map(comment_to_input).collect()
+}
+
+/// Convert a slice of core [`Comment`] records into platform-aware analysis [`CommentInput`] records.
+pub fn comments_to_inputs_for(platform: Platform, comments: &[Comment]) -> Vec<CommentInput> {
+    comments
+        .iter()
+        .map(|comment| comment_to_input_for(platform, comment))
+        .collect()
 }
 
 /// Convert a single core [`Dynamic`] into an analysis [`DynamicInput`].

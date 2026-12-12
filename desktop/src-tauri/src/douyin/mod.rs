@@ -1,6 +1,7 @@
 //! Isolated WebView2 session coordinator for Douyin authentication and same-origin API bridging.
 
 pub mod bridge;
+pub mod transport_adapter;
 pub mod window;
 
 use std::fmt;

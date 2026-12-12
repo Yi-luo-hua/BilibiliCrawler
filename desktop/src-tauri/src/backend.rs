@@ -17,6 +17,7 @@ use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use base64::Engine;
+use bilibili_crawler_analysis::prompt::normalize_source;
 use bilibili_crawler_analysis::{
     AnalysisParams, AnalysisResult, CancelToken as AnalysisCancelToken, ChartAssetRef,
     CustomAnalysisModule, LlmConfig, ReportContext, WordCloudTheme,
@@ -27,19 +28,23 @@ use bilibili_crawler_core::comment_crawler::{
 use bilibili_crawler_core::paths::{
     agent_runs_root, analysis_assets_root, migrate_legacy_output, ASSETS_DIR_NAME, RUNS_DIR_NAME,
 };
+use bilibili_crawler_core::platform::{parse_crawl_target, Platform};
 use bilibili_crawler_core::run_store::{atomic_write_bytes, new_run_id, ASSETS_DIR};
 use bilibili_crawler_core::{
     register_secret, render_qrcode_data_url, scrub, BilibiliApi, CallerPolicy, Comment,
-    CommentStats, CrawlError, CsvExporter, Dynamic, DynamicCrawler, EventKind, LlmCredentials,
-    RunStatus, RunStore, ServiceError, TaskEvent,
+    CommentExportProfile, CommentStats, CrawlError, CsvExporter, Dynamic, DynamicCrawler,
+    EventKind, LlmCredentials, RunStatus, RunStore, ServiceError, TaskEvent,
 };
 use bilibili_crawler_service::{
-    comments_to_inputs, dynamics_to_inputs, AgentService, AnalysisBackend, AnalyzeRequest,
-    CommentCrawlerBackend, CrawlRequest, DefaultAnalysisBackend, DefaultCommentCrawlerBackend,
+    comments_to_inputs_for, dynamics_to_inputs, platform_to_analysis, AgentService,
+    AnalysisBackend, AnalyzeRequest, CommentCrawlerBackend, CrawlRequest, DefaultAnalysisBackend,
+    DefaultCommentCrawlerBackend,
 };
 use regex::Regex;
 use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
+
+use crate::douyin::{DouyinSessionSnapshot, DouyinSessionStatus};
 
 static RE_PAGE_NUM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"第\s*(\d+)\s*页").expect("page progress regex must compile"));
@@ -57,6 +62,14 @@ pub trait EventSink: Send + Sync + 'static {
 
 /// Boxed `Send` future alias for pluggable async backend traits.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Pluggable Douyin session lifecycle controller backed by WebView2 in production
+/// and deterministic fakes in headless RPC tests.
+pub trait DouyinSessionController: Send + Sync {
+    fn open_session<'a>(&'a self) -> BoxFuture<'a, Result<DouyinSessionSnapshot, String>>;
+    fn check_status<'a>(&'a self) -> BoxFuture<'a, DouyinSessionSnapshot>;
+    fn close_session<'a>(&'a self) -> BoxFuture<'a, Result<(), String>>;
+}
 
 /// Result of a dynamic crawl (either full list or [`CrawlError`] carrying partial records).
 pub type DynamicCrawlResult = Result<Vec<Dynamic>, CrawlError<Dynamic>>;
@@ -318,12 +331,18 @@ struct StoredAnalysis {
     attempt_word_cloud_asset_path: Option<PathBuf>,
 }
 
+#[derive(Clone)]
+struct CommentDataset {
+    platform: Platform,
+    run_id: String,
+    comments: Arc<Vec<Comment>>,
+}
+
 struct BackendMutableState {
     active_task: Option<ActiveTask>,
     qr_session: Option<(u64, CrawlCancelToken)>,
-    last_comments: Arc<Vec<Comment>>,
+    comment_dataset: CommentDataset,
     last_dynamics: Arc<Vec<Dynamic>>,
-    last_comment_run_id: String,
     last_analysis: Option<StoredAnalysis>,
 }
 
@@ -332,9 +351,12 @@ impl BackendMutableState {
         Self {
             active_task: None,
             qr_session: None,
-            last_comments: Arc::new(Vec::new()),
+            comment_dataset: CommentDataset {
+                platform: Platform::Bilibili,
+                run_id: String::new(),
+                comments: Arc::new(Vec::new()),
+            },
             last_dynamics: Arc::new(Vec::new()),
-            last_comment_run_id: String::new(),
             last_analysis: None,
         }
     }
@@ -346,6 +368,7 @@ struct DesktopBackendInner {
     runtime: tokio::runtime::Handle,
     api: BilibiliApi,
     agent_service: AgentService,
+    douyin_session: Option<Arc<dyn DouyinSessionController>>,
     dynamic_backend: Arc<dyn DynamicCrawlerBackend>,
     analysis_backend: Arc<dyn AnalysisBackend>,
     qr_backend: Arc<dyn QrLoginBackend>,
@@ -413,6 +436,8 @@ pub struct DesktopBackendBuilder {
     api: Option<BilibiliApi>,
     store: Option<RunStore>,
     crawler_backend: Option<Arc<dyn CommentCrawlerBackend>>,
+    douyin_backend: Option<Arc<dyn CommentCrawlerBackend>>,
+    douyin_session: Option<Arc<dyn DouyinSessionController>>,
     dynamic_backend: Option<Arc<dyn DynamicCrawlerBackend>>,
     analysis_backend: Option<Arc<dyn AnalysisBackend>>,
     qr_backend: Option<Arc<dyn QrLoginBackend>>,
@@ -430,6 +455,8 @@ impl DesktopBackendBuilder {
             api: None,
             store: None,
             crawler_backend: None,
+            douyin_backend: None,
+            douyin_session: None,
             dynamic_backend: None,
             analysis_backend: None,
             qr_backend: None,
@@ -452,6 +479,16 @@ impl DesktopBackendBuilder {
 
     pub fn crawler_backend(mut self, backend: Arc<dyn CommentCrawlerBackend>) -> Self {
         self.crawler_backend = Some(backend);
+        self
+    }
+
+    pub fn douyin_backend(mut self, backend: Arc<dyn CommentCrawlerBackend>) -> Self {
+        self.douyin_backend = Some(backend);
+        self
+    }
+
+    pub fn douyin_session(mut self, session: Arc<dyn DouyinSessionController>) -> Self {
+        self.douyin_session = Some(session);
         self
     }
 
@@ -517,6 +554,9 @@ impl DesktopBackendBuilder {
             .retain_outcome(true)
             .runtime_handle(self.runtime.clone())
             .events(move |event| listener_bridge.handle_agent_event(event));
+        if let Some(douyin_backend) = self.douyin_backend {
+            service_builder = service_builder.douyin_backend(douyin_backend);
+        }
         if let Some(store) = self.store {
             service_builder = service_builder.store(store);
         }
@@ -543,6 +583,7 @@ impl DesktopBackendBuilder {
             runtime: self.runtime.clone(),
             api,
             agent_service,
+            douyin_session: self.douyin_session,
             dynamic_backend,
             analysis_backend,
             qr_backend,
@@ -643,15 +684,34 @@ impl DesktopBackend {
             .state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .last_comment_run_id
+            .comment_dataset
+            .run_id
             .clone()
+    }
+
+    /// Platform associated with the latest comment dataset.
+    pub fn last_comment_platform(&self) -> Platform {
+        self.inner
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .comment_dataset
+            .platform
     }
 
     /// Seed in-memory comments without a persisted `run_id` (for compatibility tests).
     pub fn seed_in_memory_comments(&self, comments: Vec<Comment>) {
+        self.seed_in_memory_platform_comments(Platform::Bilibili, comments);
+    }
+
+    /// Seed platform-tagged in-memory comments without a persisted `run_id` (for tests).
+    pub fn seed_in_memory_platform_comments(&self, platform: Platform, comments: Vec<Comment>) {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.last_comments = Arc::new(comments);
-        st.last_comment_run_id.clear();
+        st.comment_dataset = CommentDataset {
+            platform,
+            run_id: String::new(),
+            comments: Arc::new(comments),
+        };
     }
 
     /// Seed in-memory dynamics (for compatibility tests).
@@ -718,20 +778,10 @@ impl DesktopBackendInner {
             .unwrap_or_default();
 
         let result: Result<(), String> = match method {
-            "session.status" => {
-                let logged_in = self.logged_in.load(Ordering::SeqCst);
-                let task_running = self.is_task_running();
-                emit_response(
-                    self.sink.as_ref(),
-                    &request_id,
-                    true,
-                    json!({
-                        "logged_in": logged_in,
-                        "task_running": task_running,
-                    }),
-                );
-                Ok(())
-            }
+            "session.status" => self.handle_session_status(request_id.clone()),
+            "douyin.session.open" => self.handle_douyin_session_open(request_id.clone()),
+            "douyin.session.status" => self.handle_douyin_session_status(request_id.clone()),
+            "douyin.session.close" => self.handle_douyin_session_close(request_id.clone()),
             "comments.start" => self.handle_comments_start(&request_id, params),
             "dynamics.start" => self.handle_dynamics_start(&request_id, params),
             "task.stop" => {
@@ -792,6 +842,158 @@ impl DesktopBackendInner {
         }
     }
 
+    fn handle_session_status(self: &Arc<Self>, request_id: Value) -> Result<(), String> {
+        let logged_in = self.logged_in.load(Ordering::SeqCst);
+        let task_running = self.is_task_running();
+        let Some(ref ctrl) = self.douyin_session else {
+            emit_response(
+                self.sink.as_ref(),
+                &request_id,
+                true,
+                json!({
+                    "logged_in": logged_in,
+                    "task_running": task_running,
+                    "douyin_logged_in": false,
+                    "douyin_session_status": DouyinSessionStatus::Closed,
+                }),
+            );
+            return Ok(());
+        };
+        let ctrl = Arc::clone(ctrl);
+        let sink = Arc::clone(&self.sink);
+        self.runtime.spawn(async move {
+            let snap = ctrl.check_status().await;
+            emit_response(
+                sink.as_ref(),
+                &request_id,
+                true,
+                json!({
+                    "logged_in": logged_in,
+                    "task_running": task_running,
+                    "douyin_logged_in": snap.logged_in,
+                    "douyin_session_status": snap.status,
+                }),
+            );
+        });
+        Ok(())
+    }
+
+    fn handle_douyin_session_open(self: &Arc<Self>, request_id: Value) -> Result<(), String> {
+        let Some(ref ctrl) = self.douyin_session else {
+            return Err("当前运行环境不支持抖音登录窗口".to_string());
+        };
+        let ctrl = Arc::clone(ctrl);
+        let sink = Arc::clone(&self.sink);
+        self.runtime.spawn(async move {
+            match ctrl.open_session().await {
+                Ok(snap) => {
+                    emit_response(
+                        sink.as_ref(),
+                        &request_id,
+                        true,
+                        douyin_snapshot_response(&snap),
+                    );
+                }
+                Err(err) => {
+                    let safe = scrub(&err);
+                    emit_response(
+                        sink.as_ref(),
+                        &request_id,
+                        false,
+                        json!({ "error": safe }),
+                    );
+                    emit_event(
+                        sink.as_ref(),
+                        json!({ "event": "error", "message": safe }),
+                    );
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn handle_douyin_session_status(self: &Arc<Self>, request_id: Value) -> Result<(), String> {
+        let Some(ref ctrl) = self.douyin_session else {
+            let snap = DouyinSessionSnapshot {
+                status: DouyinSessionStatus::Closed,
+                logged_in: false,
+                window_open: false,
+                message: "当前运行模式未启用抖音登录窗口".to_string(),
+            };
+            emit_response(
+                self.sink.as_ref(),
+                &request_id,
+                true,
+                douyin_snapshot_response(&snap),
+            );
+            return Ok(());
+        };
+        let ctrl = Arc::clone(ctrl);
+        let sink = Arc::clone(&self.sink);
+        self.runtime.spawn(async move {
+            let snap = ctrl.check_status().await;
+            emit_response(
+                sink.as_ref(),
+                &request_id,
+                true,
+                douyin_snapshot_response(&snap),
+            );
+        });
+        Ok(())
+    }
+
+    fn handle_douyin_session_close(self: &Arc<Self>, request_id: Value) -> Result<(), String> {
+        let Some(ref ctrl) = self.douyin_session else {
+            let snap = DouyinSessionSnapshot {
+                status: DouyinSessionStatus::Closed,
+                logged_in: false,
+                window_open: false,
+                message: "抖音会话已关闭".to_string(),
+            };
+            emit_response(
+                self.sink.as_ref(),
+                &request_id,
+                true,
+                douyin_snapshot_response(&snap),
+            );
+            return Ok(());
+        };
+        let ctrl = Arc::clone(ctrl);
+        let sink = Arc::clone(&self.sink);
+        self.runtime.spawn(async move {
+            match ctrl.close_session().await {
+                Ok(()) => {
+                    let snap = DouyinSessionSnapshot {
+                        status: DouyinSessionStatus::Closed,
+                        logged_in: false,
+                        window_open: false,
+                        message: "已关闭抖音登录窗口".to_string(),
+                    };
+                    emit_response(
+                        sink.as_ref(),
+                        &request_id,
+                        true,
+                        douyin_snapshot_response(&snap),
+                    );
+                }
+                Err(err) => {
+                    let safe = scrub(&err);
+                    emit_response(
+                        sink.as_ref(),
+                        &request_id,
+                        false,
+                        json!({ "error": safe }),
+                    );
+                    emit_event(
+                        sink.as_ref(),
+                        json!({ "event": "error", "message": safe }),
+                    );
+                }
+            }
+        });
+        Ok(())
+    }
+
     // ------------------------------------------------------------------------
     //  comments.start
     // ------------------------------------------------------------------------
@@ -837,6 +1039,26 @@ impl DesktopBackendInner {
         let include_replies = param_bool(&params, "include_replies").unwrap_or(true);
         let sort_mode = param_i64(&params, "sort_mode").unwrap_or(3);
         let target_input = param_string(&params, "input").unwrap_or_default();
+        let platform_hint = match param_string(&params, "platform").as_deref().map(str::trim) {
+            None | Some("") | Some("auto") | Some("AUTO") => None,
+            Some(other) => match other.parse::<Platform>() {
+                Ok(platform) => Some(platform),
+                Err(err) => {
+                    emit_event(
+                        self.sink.as_ref(),
+                        json!({
+                            "event": "error",
+                            "mode": "comments",
+                            "message": scrub(&err.message),
+                        }),
+                    );
+                    return;
+                }
+            },
+        };
+        let resolved_platform = parse_crawl_target(&target_input, platform_hint)
+            .map(|target| target.platform())
+            .unwrap_or_else(|_| platform_hint.unwrap_or(Platform::Bilibili));
 
         self.bridge
             .comment_max_pages
@@ -848,7 +1070,11 @@ impl DesktopBackendInner {
             let empty_stats = CommentStats::default();
             {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                st.last_comments = Arc::new(Vec::new());
+                st.comment_dataset = CommentDataset {
+                    platform: resolved_platform,
+                    run_id: String::new(),
+                    comments: Arc::new(Vec::new()),
+                };
             }
             emit_event(
                 self.sink.as_ref(),
@@ -856,7 +1082,13 @@ impl DesktopBackendInner {
             );
             emit_event(
                 self.sink.as_ref(),
-                json!({ "event": "finished", "mode": "comments", "count": 0, "stats": empty_stats }),
+                json!({
+                    "event": "finished",
+                    "mode": "comments",
+                    "platform": resolved_platform.as_str(),
+                    "count": 0,
+                    "stats": empty_stats,
+                }),
             );
             return;
         }
@@ -864,7 +1096,8 @@ impl DesktopBackendInner {
         let crawl_req = CrawlRequest::new(target_input.clone())
             .with_max_pages(max_pages)
             .with_include_replies(include_replies)
-            .with_sort_mode(sort_mode);
+            .with_sort_mode(sort_mode)
+            .with_platform_opt(platform_hint);
 
         let started = match self.agent_service.start_crawl(crawl_req) {
             Ok(snap) => snap,
@@ -954,14 +1187,18 @@ impl DesktopBackendInner {
                     let stats = out.stats;
                     {
                         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.last_comments = out.comments;
-                        st.last_comment_run_id = started.run_id.clone();
+                        st.comment_dataset = CommentDataset {
+                            platform: resolved_platform,
+                            run_id: started.run_id.clone(),
+                            comments: out.comments,
+                        };
                     }
                     emit_event(
                         self.sink.as_ref(),
                         json!({
                             "event": "partial",
                             "mode": "comments",
+                            "platform": resolved_platform.as_str(),
                             "count": count,
                             "stats": stats,
                         }),
@@ -1001,8 +1238,11 @@ impl DesktopBackendInner {
         let count = comments_arc.len();
         {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            st.last_comments = comments_arc;
-            st.last_comment_run_id = started.run_id;
+            st.comment_dataset = CommentDataset {
+                platform: resolved_platform,
+                run_id: started.run_id,
+                comments: comments_arc,
+            };
         }
 
         for warning in &snapshot.warnings {
@@ -1028,6 +1268,7 @@ impl DesktopBackendInner {
             json!({
                 "event": "finished",
                 "mode": "comments",
+                "platform": resolved_platform.as_str(),
                 "count": count,
                 "stats": stats,
             }),
@@ -1458,14 +1699,20 @@ impl DesktopBackendInner {
         let kind = param_string(&params, "kind").unwrap_or_default();
 
         enum ExportSnapshot {
-            Comments(Arc<Vec<Comment>>),
+            Comments {
+                platform: Platform,
+                comments: Arc<Vec<Comment>>,
+            },
             Dynamics(Arc<Vec<Dynamic>>),
         }
 
         let snapshot = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             match kind.as_str() {
-                "comments" => ExportSnapshot::Comments(Arc::clone(&st.last_comments)),
+                "comments" => ExportSnapshot::Comments {
+                    platform: st.comment_dataset.platform,
+                    comments: Arc::clone(&st.comment_dataset.comments),
+                },
                 "dynamics" => ExportSnapshot::Dynamics(Arc::clone(&st.last_dynamics)),
                 _ => return Err("未知导出类型".to_string()),
             }
@@ -1475,8 +1722,17 @@ impl DesktopBackendInner {
         self.runtime.spawn(async move {
             let path_for_io = path.clone();
             let io_result = tokio::task::spawn_blocking(move || match snapshot {
-                ExportSnapshot::Comments(comments) => {
-                    CsvExporter::export_comments(&comments, &path_for_io, None, false)
+                ExportSnapshot::Comments { platform, comments } => {
+                    let profile = match platform {
+                        Platform::Bilibili => CommentExportProfile::BilibiliLegacy,
+                        Platform::Douyin => CommentExportProfile::Douyin,
+                    };
+                    CsvExporter::export_comments_with_profile(
+                        &comments,
+                        &path_for_io,
+                        profile,
+                        false,
+                    )
                 }
                 ExportSnapshot::Dynamics(dynamics) => {
                     CsvExporter::export_dynamics(&dynamics, &path_for_io, None, false)
@@ -1532,10 +1788,24 @@ impl DesktopBackendInner {
         params: Map<String, Value>,
     ) -> Result<(), String> {
         let direct_cancel = AnalysisCancelToken::new();
+        let source_param = param_string(&params, "source");
         let task_seq = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.active_task.is_some() {
                 return Err("已有任务正在运行".to_string());
+            }
+            let normalized = normalize_source(
+                st.comment_dataset.comments.len(),
+                st.last_dynamics.len(),
+                source_param.as_deref(),
+            );
+            if normalized == "all"
+                && st.comment_dataset.platform == Platform::Douyin
+                && !st.last_dynamics.is_empty()
+            {
+                return Err(
+                    "不能将抖音评论与 B 站动态混合分析，请单独选择评论或动态数据源".to_string(),
+                );
             }
             let seq = self.next_task_seq.fetch_add(1, Ordering::SeqCst);
             st.active_task = Some(ActiveTask::Analysis {
@@ -1568,22 +1838,29 @@ impl DesktopBackendInner {
             mode: ActiveMode::Analysis,
         };
 
-        let (last_comment_run_id, last_comments, last_dynamics) = {
+        let (comment_dataset, last_dynamics) = {
             let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            (
-                st.last_comment_run_id.clone(),
-                Arc::clone(&st.last_comments),
-                Arc::clone(&st.last_dynamics),
-            )
+            (st.comment_dataset.clone(), Arc::clone(&st.last_dynamics))
         };
 
         let source_param = param_string(&params, "source");
-        if source_param.as_deref() == Some("comments") && !last_comment_run_id.is_empty() {
-            self.run_comment_analysis(task_seq, &last_comment_run_id, &last_comments, params)
-                .await;
+        if source_param.as_deref() == Some("comments") && !comment_dataset.run_id.is_empty() {
+            self.run_comment_analysis(
+                task_seq,
+                &comment_dataset.run_id,
+                &comment_dataset.comments,
+                params,
+            )
+            .await;
         } else {
-            self.run_direct_analysis(&last_comments, &last_dynamics, params, direct_cancel)
-                .await;
+            self.run_direct_analysis(
+                comment_dataset.platform,
+                &comment_dataset.comments,
+                &last_dynamics,
+                params,
+                direct_cancel,
+            )
+            .await;
         }
     }
 
@@ -1811,6 +2088,7 @@ impl DesktopBackendInner {
 
     async fn run_direct_analysis(
         &self,
+        comment_platform: Platform,
         comments: &Arc<Vec<Comment>>,
         dynamics: &Arc<Vec<Dynamic>>,
         params: Map<String, Value>,
@@ -1839,12 +2117,26 @@ impl DesktopBackendInner {
             register_secret(&llm_config.api_key);
         }
 
+        let source_param = param_string(&params, "source");
+        let effective_source = normalize_source(
+            comments.len(),
+            dynamics.len(),
+            source_param.as_deref(),
+        );
+        let effective_platform = if effective_source == "dynamics" {
+            Platform::Bilibili
+        } else {
+            comment_platform
+        };
+        let analysis_platform = platform_to_analysis(effective_platform);
+
         let wc_theme = self.resolve_word_cloud_theme(
             param_string(&params, "word_cloud_theme").as_deref(),
             param_string(&params, "ui_theme").as_deref(),
         );
         let analysis_params = AnalysisParams {
-            source: param_string(&params, "source"),
+            platform: analysis_platform,
+            source: source_param,
             strategy: param_string(&params, "strategy"),
             sample_size: param_usize(&params, "sample_size"),
             batch_size: param_usize(&params, "batch_size"),
@@ -1857,7 +2149,7 @@ impl DesktopBackendInner {
             ..AnalysisParams::default()
         };
 
-        let comment_inputs = comments_to_inputs(comments);
+        let comment_inputs = comments_to_inputs_for(effective_platform, comments);
         let dynamic_inputs = dynamics_to_inputs(dynamics);
 
         let sink_for_cb = Arc::clone(&self.sink);
@@ -1932,7 +2224,10 @@ impl DesktopBackendInner {
                     st.last_analysis = Some(StoredAnalysis {
                         generation,
                         result: result_arc,
-                        report_context: ReportContext::default(),
+                        report_context: ReportContext {
+                            platform: analysis_platform,
+                            ..ReportContext::default()
+                        },
                         run_id: None,
                         word_cloud_asset_path: persisted_wc_path,
                         attempt_word_cloud_asset_path: None,
@@ -2730,4 +3025,15 @@ fn build_stored_word_cloud_asset(result: &AnalysisResult) -> Option<PreparedChar
     }
 
     None
+}
+
+fn douyin_snapshot_response(snap: &DouyinSessionSnapshot) -> Value {
+    json!({
+        "status": snap.status,
+        "logged_in": snap.logged_in,
+        "window_open": snap.window_open,
+        "message": snap.message,
+        "douyin_logged_in": snap.logged_in,
+        "douyin_session_status": snap.status,
+    })
 }

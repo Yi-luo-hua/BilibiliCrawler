@@ -19,14 +19,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use bilibili_crawler_analysis::aggregation::NO_LOCATION_WARNING;
+use bilibili_crawler_analysis::aggregation::{no_location_warning_for, NO_LOCATION_WARNING};
 use bilibili_crawler_analysis::processor::LlmAnalysisProcessor;
 use bilibili_crawler_analysis::prompt::normalize_custom_modules;
 use bilibili_crawler_analysis::provider_errors::AnalysisError;
 use bilibili_crawler_analysis::report::build_markdown_report;
 use bilibili_crawler_analysis::types::{
-    AnalysisParams, AnalysisResult, CancelToken as AnalysisCancelToken, CommentInput,
-    CustomAnalysisModule, DynamicInput, ReportContext,
+    AnalysisParams, AnalysisPlatform, AnalysisResult, CancelToken as AnalysisCancelToken,
+    CommentInput, CustomAnalysisModule, DynamicInput, ReportContext,
 };
 use bilibili_crawler_core::api::BilibiliApi;
 use bilibili_crawler_core::comment_crawler::{
@@ -36,11 +36,13 @@ use bilibili_crawler_core::credentials::{
     register_secret, resolve_bilibili_cookie, resolve_llm_credentials, scrub, LlmCredentials,
 };
 use bilibili_crawler_core::data_processor::DataProcessor;
-use bilibili_crawler_core::helpers::parse_input;
 use bilibili_crawler_core::models::{
     CallerPolicy, Comment, CommentStats, ErrorCode, EventKind, RunStatus, ServiceError, TargetInfo,
     TaskEvent, TaskKind, TaskOutcome, TaskSnapshot, SAMPLE_SIZE_DEFAULT,
     SAMPLE_SIZE_WARN_THRESHOLD,
+};
+use bilibili_crawler_core::platform::{
+    parse_crawl_target, CommentEncoding, CommentSort, CrawlTarget, Platform,
 };
 use bilibili_crawler_core::run_store::{new_run_id, RunStore, ANALYSIS_JSON, ANALYSIS_KEYS};
 use chrono::Local;
@@ -48,8 +50,9 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Notify;
 
 use crate::convert::{
-    comments_to_inputs, comments_to_quote_sources, credentials_to_llm_config, error_code_from_str,
-    format_pubdate, with_generated_module_ids, word_cloud_chart_assets,
+    comments_to_inputs_for, comments_to_quote_sources, credentials_to_llm_config,
+    error_code_from_str, format_pubdate, platform_to_analysis, with_generated_module_ids,
+    word_cloud_chart_assets,
 };
 
 /// One progress queue item `(percent 0..=100, stage_message)`.
@@ -191,6 +194,7 @@ pub struct CrawlRequest {
     pub max_pages: Option<i64>,
     pub include_replies: bool,
     pub sort_mode: i64,
+    pub platform: Option<Platform>,
 }
 
 impl CrawlRequest {
@@ -200,6 +204,7 @@ impl CrawlRequest {
             max_pages: None,
             include_replies: true,
             sort_mode: 3,
+            platform: None,
         }
     }
 
@@ -220,6 +225,16 @@ impl CrawlRequest {
 
     pub fn with_sort_mode(mut self, sort_mode: i64) -> Self {
         self.sort_mode = sort_mode;
+        self
+    }
+
+    pub fn with_platform(mut self, platform: Platform) -> Self {
+        self.platform = Some(platform);
+        self
+    }
+
+    pub fn with_platform_opt(mut self, platform: Option<Platform>) -> Self {
+        self.platform = platform;
         self
     }
 }
@@ -371,6 +386,16 @@ impl CrawlAndAnalyzeRequest {
         self
     }
 
+    pub fn with_platform(mut self, platform: Platform) -> Self {
+        self.crawl.platform = Some(platform);
+        self
+    }
+
+    pub fn with_platform_opt(mut self, platform: Option<Platform>) -> Self {
+        self.crawl.platform = platform;
+        self
+    }
+
     pub fn with_sample_size(mut self, sample_size: usize) -> Self {
         self.sample_size = Some(sample_size);
         self
@@ -468,21 +493,37 @@ impl ServiceOutcome {
 #[derive(Debug, Clone)]
 struct ResolvedCrawlParams {
     url: String,
+    platform: Platform,
     max_pages: i64,
     include_replies: bool,
     sort_mode: i64,
+    effective_sort: CommentSort,
+    crawler_sort_mode: i64,
 }
 
 impl ResolvedCrawlParams {
     fn to_public_map(&self) -> Map<String, Value> {
         let mut map = Map::new();
         map.insert("url".to_string(), Value::String(self.url.clone()));
+        map.insert(
+            "platform".to_string(),
+            Value::String(self.platform.as_str().to_string()),
+        );
+        map.insert(
+            "comment_encoding".to_string(),
+            Value::String(self.platform.default_comment_encoding().as_str().to_string()),
+        );
         map.insert("max_pages".to_string(), Value::from(self.max_pages));
         map.insert(
             "include_replies".to_string(),
             Value::Bool(self.include_replies),
         );
         map.insert("sort_mode".to_string(), Value::from(self.sort_mode));
+        if self.platform == Platform::Douyin {
+            if let Ok(val) = serde_json::to_value(self.effective_sort) {
+                map.insert("effective_sort".to_string(), val);
+            }
+        }
         map
     }
 }
@@ -633,6 +674,7 @@ struct TaskState {
     counts: BTreeMap<String, i64>,
     summary: String,
     artifacts: BTreeMap<String, String>,
+    platform: Platform,
     target: Option<TargetInfo>,
     warnings: Vec<String>,
     location_warned: bool,
@@ -695,6 +737,7 @@ impl TaskEntry {
                 counts: BTreeMap::new(),
                 summary: String::new(),
                 artifacts: BTreeMap::new(),
+                platform: Platform::Bilibili,
                 target: None,
                 warnings: Vec::new(),
                 location_warned: false,
@@ -1012,15 +1055,27 @@ impl TaskEntry {
             .clone()
     }
 
+    fn set_platform(&self, platform: Platform) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.platform = platform;
+    }
+
+    fn platform(&self) -> Platform {
+        let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.platform
+    }
+
     fn seed_from_manifest(
         &self,
         counts: BTreeMap<String, i64>,
         artifacts: BTreeMap<String, String>,
+        platform: Platform,
         target: Option<TargetInfo>,
     ) {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.counts = counts;
         st.artifacts = artifacts;
+        st.platform = platform;
         if target.is_some() {
             st.target = target;
         }
@@ -1040,6 +1095,7 @@ struct AgentServiceInner {
     api_is_foreign: bool,
     cookie: RwLock<String>,
     crawler_backend: Arc<dyn CommentCrawlerBackend>,
+    douyin_backend: Option<Arc<dyn CommentCrawlerBackend>>,
     analysis_backend: Arc<dyn AnalysisBackend>,
     credentials_resolver: CredentialsResolver,
     policy: CallerPolicy,
@@ -1081,6 +1137,7 @@ pub struct AgentServiceBuilder {
     api_is_foreign: bool,
     cookie: String,
     crawler_backend: Option<Arc<dyn CommentCrawlerBackend>>,
+    douyin_backend: Option<Arc<dyn CommentCrawlerBackend>>,
     analysis_backend: Option<Arc<dyn AnalysisBackend>>,
     credentials_resolver: Option<CredentialsResolver>,
     policy: CallerPolicy,
@@ -1097,6 +1154,7 @@ impl Default for AgentServiceBuilder {
             api_is_foreign: false,
             cookie: String::new(),
             crawler_backend: None,
+            douyin_backend: None,
             analysis_backend: None,
             credentials_resolver: None,
             policy: CallerPolicy::agent(),
@@ -1139,6 +1197,11 @@ impl AgentServiceBuilder {
 
     pub fn crawler_backend(mut self, backend: Arc<dyn CommentCrawlerBackend>) -> Self {
         self.crawler_backend = Some(backend);
+        self
+    }
+
+    pub fn douyin_backend(mut self, backend: Arc<dyn CommentCrawlerBackend>) -> Self {
+        self.douyin_backend = Some(backend);
         self
     }
 
@@ -1213,6 +1276,7 @@ impl AgentServiceBuilder {
                 api_is_foreign: self.api_is_foreign,
                 cookie: RwLock::new(resolved_cookie),
                 crawler_backend,
+                douyin_backend: self.douyin_backend,
                 analysis_backend,
                 credentials_resolver,
                 policy: self.policy,
@@ -1311,8 +1375,9 @@ impl AgentService {
         let params = self.resolve_crawl_params(&request.into())?;
         // Claim the slot before touching disk so a BUSY rejection never leaves an orphan run dir.
         let task = self.begin(TaskKind::Crawl, new_run_id())?;
+        task.set_platform(params.platform);
         let public_params = Value::Object(params.to_public_map());
-        self.create_run_or_release(&task, TaskKind::Crawl, &public_params)?;
+        self.create_run_or_release(&task, TaskKind::Crawl, &public_params, Some(params.platform))?;
 
         let snapshot = task.snapshot();
         let inner = Arc::clone(&self.inner);
@@ -1337,7 +1402,7 @@ impl AgentService {
         let req = request.into();
         // Validate run and comments BEFORE claiming the single-task slot.
         self.inner.store.run_dir(&req.run_id, false)?;
-        let loaded_comments = Arc::new(self.inner.store.load_comments(&req.run_id)?);
+        let loaded_comments = Arc::new(self.inner.store.load_platform_comments(&req.run_id)?);
         let analysis_params = self.resolve_analysis_params(
             req.sample_size,
             req.strategy.as_deref(),
@@ -1391,12 +1456,14 @@ impl AgentService {
         )?;
 
         let task = self.begin(TaskKind::CrawlAndAnalyze, new_run_id())?;
+        task.set_platform(crawl_params.platform);
         let mut combined_params = crawl_params.to_public_map();
         combined_params.extend(analysis_params.to_public_map());
         self.create_run_or_release(
             &task,
             TaskKind::CrawlAndAnalyze,
             &Value::Object(combined_params),
+            Some(crawl_params.platform),
         )?;
 
         let snapshot = task.snapshot();
@@ -1612,9 +1679,26 @@ impl AgentService {
         task: &Arc<TaskEntry>,
         kind: TaskKind,
         params: &Value,
+        platform: Option<Platform>,
     ) -> Result<(), ServiceError> {
-        match self.inner.store.create_run(&task.run_id, kind, params) {
-            Ok(_) => Ok(()),
+        let created = self.inner.store.create_run(&task.run_id, kind, params);
+        let persisted = created.and_then(|_| {
+            if let Some(plat) = platform {
+                let mut changes = Map::new();
+                changes.insert(
+                    "platform".to_string(),
+                    Value::String(plat.as_str().to_string()),
+                );
+                changes.insert(
+                    "comment_encoding".to_string(),
+                    Value::String(plat.default_comment_encoding().as_str().to_string()),
+                );
+                self.inner.store.update_manifest(&task.run_id, changes)?;
+            }
+            Ok(())
+        });
+        match persisted {
+            Ok(()) => Ok(()),
             Err(err) => {
                 {
                     let mut guard = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1645,17 +1729,19 @@ impl AgentService {
             .store
             .artifacts(run_id, Some(&existing))
             .unwrap_or_default();
+        let platform = detect_run_platform(&existing);
         let target = existing
             .get("target")
             .and_then(|v| serde_json::from_value::<TargetInfo>(v.clone()).ok())
             .filter(|t| {
                 !t.bvid.is_empty()
                     || t.aid != 0
+                    || !t.external_id.as_deref().unwrap_or("").is_empty()
                     || !t.title.is_empty()
                     || !t.owner.is_empty()
                     || t.pubdate.is_some()
             });
-        task.seed_from_manifest(counts, artifacts, target);
+        task.seed_from_manifest(counts, artifacts, platform, target);
     }
 
     fn spawn_task<F>(&self, fut: F)
@@ -1689,17 +1775,55 @@ impl AgentService {
         if target.is_empty() {
             return Err(ServiceError::new(ErrorCode::InvalidInput, "url 不能为空"));
         }
-        reject_unsupported_target(target)?;
-        let sort_mode = if matches!(request.sort_mode, 2 | 3) {
-            request.sort_mode
-        } else {
-            3
+        let parsed_target = parse_crawl_target(target, request.platform)?;
+        if let CrawlTarget::Bilibili(ref parsed) = parsed_target {
+            if parsed.content_type.is_none() && parsed.uid.is_some() {
+                return Err(ServiceError::new(
+                    ErrorCode::InvalidInput,
+                    format!(
+                        "{target:?} 是用户空间/UID。本命令只爬取单个内容的评论区；按用户爬取动态目前只有桌面应用支持。"
+                    ),
+                ));
+            }
+        }
+        let platform = parsed_target.platform();
+        if platform == Platform::Douyin && self.inner.douyin_backend.is_none() {
+            return Err(ServiceError::new(
+                ErrorCode::InvalidInput,
+                "当前运行环境不支持抖音交互式爬取（仅桌面端支持抖音登录采集；CLI/MCP 可对已保存的抖音 run 执行 analyze-run 重新分析）",
+            ));
+        }
+        let (sort_mode, effective_sort, crawler_sort_mode) = match platform {
+            Platform::Bilibili => {
+                let s = if matches!(request.sort_mode, 2 | 3) {
+                    request.sort_mode
+                } else {
+                    3
+                };
+                let eff = if s == 2 {
+                    CommentSort::Time
+                } else {
+                    CommentSort::Hot
+                };
+                (s, eff, s)
+            }
+            Platform::Douyin => {
+                let requested = if matches!(request.sort_mode, 0 | 2 | 3) {
+                    request.sort_mode
+                } else {
+                    0
+                };
+                (requested, CommentSort::PlatformDefault, 0)
+            }
         };
         Ok(ResolvedCrawlParams {
             url: target.to_string(),
+            platform,
             max_pages: self.inner.policy.resolve_max_pages(request.max_pages),
             include_replies: request.include_replies,
             sort_mode,
+            effective_sort,
+            crawler_sort_mode,
         })
     }
 
@@ -2103,13 +2227,21 @@ impl AgentServiceInner {
             task_for_cb.notify(EventKind::Log, text, None);
         });
 
-        let output = self
-            .crawler_backend
+        let backend = match params.platform {
+            Platform::Bilibili => &self.crawler_backend,
+            Platform::Douyin => self.douyin_backend.as_ref().ok_or_else(|| {
+                ServiceError::new(
+                    ErrorCode::InvalidInput,
+                    "当前运行环境不支持抖音交互式爬取（仅桌面端支持抖音登录采集；CLI/MCP 可对已保存的抖音 run 执行 analyze-run 重新分析）",
+                )
+            })?,
+        };
+        let output = backend
             .crawl(
                 &params.url,
                 params.include_replies,
                 params.max_pages,
-                params.sort_mode,
+                params.crawler_sort_mode,
                 progress_cb,
                 task.crawl_cancel.clone(),
             )
@@ -2155,7 +2287,7 @@ impl AgentServiceInner {
             ));
         }
 
-        self.warn_if_locations_missing(task, &cleaned);
+        self.warn_if_locations_missing(task, params.platform, &cleaned);
 
         task.update_status_phase(
             None,
@@ -2189,9 +2321,10 @@ impl AgentServiceInner {
 
         self.record_outcome_comments(task, Arc::clone(&cleaned));
 
+        let encoding = CommentEncoding::for_platform(task.platform());
         let artifacts = self
             .store
-            .save_comments(&task.run_id, &cleaned)
+            .save_platform_comments(&task.run_id, encoding, &cleaned)
             .map_err(|err| {
                 let code = if task.current_phase() == TaskKind::Analyze {
                     ErrorCode::AnalysisFailed
@@ -2225,15 +2358,20 @@ impl AgentServiceInner {
         })
     }
 
-    fn warn_if_locations_missing(&self, task: &TaskEntry, cleaned: &[Comment]) {
+    fn warn_if_locations_missing(&self, task: &TaskEntry, platform: Platform, cleaned: &[Comment]) {
         if cleaned.is_empty() {
+            return;
+        }
+        if cleaned.iter().any(|c| !c.ip_location.trim().is_empty()) {
+            return;
+        }
+        if platform == Platform::Douyin {
+            task.add_warning(no_location_warning_for(AnalysisPlatform::Douyin));
+            task.set_location_warned(true);
             return;
         }
         let cookie = self.current_cookie();
         if self.api_is_foreign && cookie.is_empty() {
-            return;
-        }
-        if cleaned.iter().any(|c| !c.ip_location.trim().is_empty()) {
             return;
         }
         if !cookie.is_empty() {
@@ -2249,9 +2387,17 @@ impl AgentServiceInner {
         task.set_location_warned(true);
     }
 
-    fn analysis_location_warning(&self, task: &TaskEntry, warning: &str) -> String {
+    fn analysis_location_warning(
+        &self,
+        task: &TaskEntry,
+        platform: Platform,
+        warning: &str,
+    ) -> String {
         if task.location_warned() {
             return String::new();
+        }
+        if platform == Platform::Douyin {
+            return no_location_warning_for(AnalysisPlatform::Douyin).to_string();
         }
         if self.api_is_foreign {
             return warning.to_string();
@@ -2285,13 +2431,22 @@ impl AgentServiceInner {
             return Ok(());
         }
 
+        let platform = self
+            .store
+            .read_manifest(&task.run_id)
+            .map(|m| detect_run_platform(&m))
+            .unwrap_or_else(|_| task.platform());
+        let analysis_platform = platform_to_analysis(platform);
+
         let comments = match preloaded_comments {
             Some(c) => c,
-            None => Arc::new(self.store.load_comments(&task.run_id)?),
+            None => Arc::new(self.store.load_platform_comments(&task.run_id)?),
         };
         warn_if_sample_is_large(task, &resolved.params, comments.len());
 
-        let comment_inputs = comments_to_inputs(&comments);
+        let comment_inputs = comments_to_inputs_for(platform, &comments);
+        let mut params_for_analysis = resolved.params.clone();
+        params_for_analysis.platform = analysis_platform;
 
         let task_for_cb = Arc::clone(task);
         let progress_cb: bilibili_crawler_analysis::ProgressCallback =
@@ -2308,7 +2463,7 @@ impl AgentServiceInner {
             .analyze(
                 &comment_inputs,
                 &[],
-                &resolved.params,
+                &params_for_analysis,
                 Some(progress_cb),
                 task.analysis_cancel.clone(),
             )
@@ -2337,9 +2492,10 @@ impl AgentServiceInner {
         let result_arc = Arc::new(result);
         self.record_outcome_analysis(task, Arc::clone(&result_arc));
 
+        let expected_no_loc = no_location_warning_for(analysis_platform);
         for warning in &result_arc.warnings {
-            if warning == NO_LOCATION_WARNING {
-                let adjusted = self.analysis_location_warning(task, warning);
+            if warning == NO_LOCATION_WARNING || warning == expected_no_loc {
+                let adjusted = self.analysis_location_warning(task, platform, warning);
                 if adjusted.is_empty() {
                     continue;
                 }
@@ -2429,7 +2585,7 @@ impl AgentServiceInner {
     }
 
     fn report_context(&self, run_id: &str, records: &[Comment]) -> ReportContext {
-        let (source_url, target) = match self.store.read_manifest(run_id) {
+        let (source_url, target, platform) = match self.store.read_manifest(run_id) {
             Ok(manifest) => {
                 let url = manifest
                     .get("params")
@@ -2442,9 +2598,10 @@ impl AgentServiceInner {
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
-                (url, target_map)
+                let platform = detect_run_platform(&manifest);
+                (url, target_map, platform)
             }
-            Err(_) => (String::new(), Map::new()),
+            Err(_) => (String::new(), Map::new(), Platform::Bilibili),
         };
 
         let source_title = target
@@ -2464,6 +2621,7 @@ impl AgentServiceInner {
         });
 
         ReportContext {
+            platform: platform_to_analysis(platform),
             chart_assets: Vec::new(),
             asset_dir_name: String::new(),
             source_url,
@@ -2476,24 +2634,36 @@ impl AgentServiceInner {
     }
 }
 
-fn reject_unsupported_target(target: &str) -> Result<(), ServiceError> {
-    let Some(parsed) = parse_input(target) else {
-        return Err(ServiceError::new(
-            ErrorCode::InvalidInput,
-            format!(
-                "无法识别的目标：{target:?}。请提供视频链接/BV 号/AV 号、动态链接或专栏 cv 链接。"
-            ),
-        ));
-    };
-    if parsed.content_type.is_none() && parsed.uid.is_some() {
-        return Err(ServiceError::new(
-            ErrorCode::InvalidInput,
-            format!(
-                "{target:?} 是用户空间/UID。本命令只爬取单个内容的评论区；按用户爬取动态目前只有桌面应用支持。"
-            ),
-        ));
+fn detect_run_platform(manifest: &Value) -> Platform {
+    if let Some(raw) = manifest.get("platform").and_then(Value::as_str) {
+        if let Ok(platform) = raw.parse::<Platform>() {
+            return platform;
+        }
     }
-    Ok(())
+    if let Some(raw) = manifest
+        .get("target")
+        .and_then(|t| t.get("platform"))
+        .and_then(Value::as_str)
+        .or_else(|| {
+            manifest
+                .get("params")
+                .and_then(|p| p.get("platform"))
+                .and_then(Value::as_str)
+        })
+    {
+        if let Ok(platform) = raw.parse::<Platform>() {
+            return platform;
+        }
+    }
+    if let Some(raw) = manifest.get("comment_encoding").and_then(Value::as_str) {
+        if let Ok(enc) = raw.parse::<CommentEncoding>() {
+            return match enc {
+                CommentEncoding::BilibiliV1 => Platform::Bilibili,
+                CommentEncoding::DouyinV1 => Platform::Douyin,
+            };
+        }
+    }
+    Platform::Bilibili
 }
 
 fn empty_crawl_message(task: &TaskEntry) -> String {

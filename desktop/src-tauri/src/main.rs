@@ -1,9 +1,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use base64::Engine;
+use bilibili_crawler_service::DouyinCommentCrawlerBackend;
 use bilibilicrawler_desktop::backend::{
-    migrate_legacy_install_outputs, DesktopBackend, EventSink,
+    migrate_legacy_install_outputs, DesktopBackend, DouyinSessionController, EventSink,
 };
+use bilibilicrawler_desktop::douyin::transport_adapter::DouyinWebviewTransport;
 use bilibilicrawler_desktop::douyin::DouyinSessionCoordinator;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -65,7 +67,14 @@ impl BackendState {
             }
         };
 
-        let backend = DesktopBackend::new(sink, runtime.handle().clone())
+        let douyin_backend = Arc::new(DouyinCommentCrawlerBackend::new(
+            DouyinWebviewTransport::new(Arc::clone(&douyin)),
+        ));
+        let douyin_session: Arc<dyn DouyinSessionController> = Arc::clone(&douyin) as _;
+        let backend = DesktopBackend::builder(sink, runtime.handle().clone())
+            .douyin_backend(douyin_backend)
+            .douyin_session(douyin_session)
+            .build()
             .map_err(|err| format!("初始化原生 Rust 后端引擎失败: {}", err.message));
 
         Self {
