@@ -1,10 +1,14 @@
 //! Atomic on-disk run persistence (`analysis-runs/<run_id>/`) with Windows Defender
 //! rename retries, streaming JSON writes, secret scrubbing, and pure-Rust PNG validation.
 
+use crate::comment_codec::{deserialize_comments_for_encoding, serialize_comments_for_encoding};
 use crate::credentials::{scrub, scrub_json_value};
-use crate::exporter::{CsvExporter, COMMENT_COLUMN_MAPPING, DEFAULT_COMMENT_COLUMNS};
+use crate::exporter::{
+    CommentExportProfile, CsvExporter, COMMENT_COLUMN_MAPPING, DEFAULT_COMMENT_COLUMNS,
+};
 use crate::models::{Comment, ErrorCode, RunStatus, ServiceError, TaskKind};
 use crate::paths::{agent_runs_root, random_hex};
+use crate::platform::{CommentEncoding, Platform};
 use base64::Engine;
 use chrono::{Local, NaiveDateTime};
 use regex::Regex;
@@ -580,6 +584,36 @@ impl RunStore {
 
     // -- comments ----------------------------------------------------------
 
+    fn export_comments_csv_atomic(
+        &self,
+        dir: &Path,
+        comments: &[Comment],
+        profile: CommentExportProfile,
+        artifacts: &mut BTreeMap<String, String>,
+    ) -> Result<(), ServiceError> {
+        let csv_path = dir.join(COMMENTS_CSV);
+        let (tmp_file, temp_path) = create_sibling_temp_file(&csv_path)
+            .map_err(|err| io_err_to_service(err, "创建临时 CSV 文件失败"))?;
+        drop(tmp_file);
+        let export_res = CsvExporter::export_comments_with_profile(comments, &temp_path, profile, false);
+        match export_res {
+            Ok(true) => {
+                if let Err(err) = atomic_replace_file(&temp_path, &csv_path) {
+                    let _ = fs::remove_file(&temp_path);
+                    return Err(io_err_to_service(err, "提交 comments.csv 失败"));
+                }
+                artifacts.insert(
+                    "comments_csv".to_string(),
+                    csv_path.to_string_lossy().to_string(),
+                );
+            }
+            _ => {
+                let _ = fs::remove_file(&temp_path);
+            }
+        }
+        Ok(())
+    }
+
     /// Stream-write `comments.json` (no full-list deepcopy) and atomically export `comments.csv`.
     pub fn save_comments(
         &self,
@@ -596,29 +630,91 @@ impl RunStore {
             "comments_json".to_string(),
             json_path.to_string_lossy().to_string(),
         );
+        self.export_comments_csv_atomic(
+            &dir,
+            comments,
+            CommentExportProfile::BilibiliLegacy,
+            &mut artifacts,
+        )?;
+        Ok(artifacts)
+    }
 
-        let csv_path = dir.join(COMMENTS_CSV);
-        let (tmp_file, temp_path) = create_sibling_temp_file(&csv_path)
-            .map_err(|err| io_err_to_service(err, "创建临时 CSV 文件失败"))?;
-        drop(tmp_file);
-        let export_res = CsvExporter::export_comments(comments, &temp_path, None, false);
-        match export_res {
-            Ok(true) => {
-                if let Err(err) = atomic_replace_file(&temp_path, &csv_path) {
-                    let _ = fs::remove_file(&temp_path);
-                    return Err(io_err_to_service(err, "提交 comments.csv 失败"));
+    /// Persist comments using the specified [`CommentEncoding`] and platform CSV profile.
+    ///
+    /// Keeps existing `schema_version == 2` untouched while recording `comment_encoding`/`platform`
+    /// metadata in `manifest.json` when using [`CommentEncoding::DouyinV1`].
+    pub fn save_platform_comments(
+        &self,
+        run_id: &str,
+        encoding: CommentEncoding,
+        comments: &[Comment],
+    ) -> Result<BTreeMap<String, String>, ServiceError> {
+        match encoding {
+            CommentEncoding::BilibiliV1 => {
+                let artifacts = self.save_comments(run_id, comments)?;
+                let dir = self.run_dir(run_id, false)?;
+                if dir.join(MANIFEST_NAME).is_file() {
+                    let manifest = self.read_manifest(run_id)?;
+                    if detect_comment_encoding(&manifest) == CommentEncoding::DouyinV1 {
+                        let mut changes = Map::new();
+                        changes.insert(
+                            "platform".to_string(),
+                            Value::String(Platform::Bilibili.as_str().to_string()),
+                        );
+                        changes.insert(
+                            "comment_encoding".to_string(),
+                            Value::String(CommentEncoding::BilibiliV1.as_str().to_string()),
+                        );
+                        self.update_manifest(run_id, changes)?;
+                    }
                 }
-                artifacts.insert(
-                    "comments_csv".to_string(),
-                    csv_path.to_string_lossy().to_string(),
-                );
+                Ok(artifacts)
             }
-            _ => {
-                let _ = fs::remove_file(&temp_path);
+            CommentEncoding::DouyinV1 => {
+                let dir = self.run_dir(run_id, true)?;
+                let encoded = serialize_comments_for_encoding(encoding, comments)?;
+                let json_path = dir.join(COMMENTS_JSON);
+                atomic_dump_json_stream(&json_path, &encoded)
+                    .map_err(|err| io_err_to_service(err, "写入 comments.json 失败"))?;
+
+                let mut artifacts = BTreeMap::new();
+                artifacts.insert(
+                    "comments_json".to_string(),
+                    json_path.to_string_lossy().to_string(),
+                );
+                self.export_comments_csv_atomic(
+                    &dir,
+                    comments,
+                    CommentExportProfile::Douyin,
+                    &mut artifacts,
+                )?;
+
+                if dir.join(MANIFEST_NAME).is_file() {
+                    let mut changes = Map::new();
+                    changes.insert(
+                        "platform".to_string(),
+                        Value::String(Platform::Douyin.as_str().to_string()),
+                    );
+                    changes.insert(
+                        "comment_encoding".to_string(),
+                        Value::String(CommentEncoding::DouyinV1.as_str().to_string()),
+                    );
+                    self.update_manifest(run_id, changes)?;
+                } else {
+                    let manifest = json!({
+                        "run_id": run_id,
+                        "platform": Platform::Douyin.as_str(),
+                        "comment_encoding": CommentEncoding::DouyinV1.as_str(),
+                        "counts": {},
+                        "artifacts": {},
+                        "warnings": [],
+                    });
+                    self.write_manifest(run_id, &manifest)?;
+                }
+
+                Ok(artifacts)
             }
         }
-
-        Ok(artifacts)
     }
 
     /// Stream-write arbitrary JSON comment rows to `comments.json` and `comments.csv`.
@@ -694,6 +790,33 @@ impl RunStore {
                 format!("run {run_id} 的评论数据格式异常"),
             )
         })
+    }
+
+    /// Load typed [`Comment`] records using the run's manifest `comment_encoding`/`platform`
+    /// metadata (defaulting to [`CommentEncoding::BilibiliV1`]).
+    pub fn load_platform_comments(&self, run_id: &str) -> Result<Vec<Comment>, ServiceError> {
+        let dir = self.run_dir(run_id, false)?;
+        let encoding = if dir.join(MANIFEST_NAME).is_file() {
+            let manifest = self.read_manifest(run_id)?;
+            detect_comment_encoding(&manifest)
+        } else {
+            CommentEncoding::BilibiliV1
+        };
+
+        let json_path = dir.join(COMMENTS_JSON);
+        if !json_path.is_file() {
+            return Err(ServiceError::new(
+                ErrorCode::NotFound,
+                format!("run {run_id} 尚无评论数据，请先完成爬取"),
+            ));
+        }
+        let raw = fs::read_to_string(&json_path).map_err(|_| {
+            ServiceError::new(ErrorCode::NotFound, format!("run {run_id} 的评论数据损坏"))
+        })?;
+        let data: Value = serde_json::from_str(&raw).map_err(|_| {
+            ServiceError::new(ErrorCode::NotFound, format!("run {run_id} 的评论数据损坏"))
+        })?;
+        deserialize_comments_for_encoding(encoding, &data)
     }
 
     /// Load raw JSON comment array from `comments.json`.
@@ -1406,6 +1529,35 @@ impl RunStore {
         }
         removed
     }
+}
+
+fn detect_comment_encoding(manifest: &Value) -> CommentEncoding {
+    if let Some(raw) = manifest.get("comment_encoding").and_then(Value::as_str) {
+        if let Ok(enc) = raw.parse::<CommentEncoding>() {
+            return enc;
+        }
+    }
+    if let Some(raw) = manifest
+        .get("platform")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            manifest
+                .get("target")
+                .and_then(|t| t.get("platform"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| {
+            manifest
+                .get("params")
+                .and_then(|p| p.get("platform"))
+                .and_then(Value::as_str)
+        })
+    {
+        if let Ok(platform) = raw.parse::<Platform>() {
+            return CommentEncoding::for_platform(platform);
+        }
+    }
+    CommentEncoding::BilibiliV1
 }
 
 fn normalize_lexical(path: &Path) -> Option<PathBuf> {

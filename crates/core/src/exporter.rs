@@ -1,6 +1,7 @@
 //! UTF-8 with BOM CSV export helpers with CWE-1236 formula injection sanitization.
 
 use crate::models::{Comment, Dynamic};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::fs::File;
@@ -43,6 +44,47 @@ pub const DEFAULT_COMMENT_COLUMNS: &[&str] = &[
     "parent_id",
     "user_id",
 ];
+
+/// Exact column key -> Chinese header mapping for Douyin comments (no `user_level`).
+pub const DOUYIN_COMMENT_COLUMN_MAPPING: &[(&str, &str)] = &[
+    ("comment_id", "评论ID"),
+    ("root_id", "根评论ID"),
+    ("parent_id", "父评论ID"),
+    ("video_oid", "视频ID"),
+    ("is_reply", "是否回复"),
+    ("username", "用户名"),
+    ("content", "评论内容"),
+    ("like_count", "点赞数"),
+    ("reply_count", "回复数"),
+    ("ctime_text", "发布时间"),
+    ("ip_location", "IP属地"),
+    ("user_id", "用户ID"),
+];
+
+/// Default ordered Douyin comment CSV columns.
+pub const DOUYIN_COMMENT_COLUMNS: &[&str] = &[
+    "comment_id",
+    "root_id",
+    "parent_id",
+    "video_oid",
+    "is_reply",
+    "username",
+    "content",
+    "like_count",
+    "reply_count",
+    "ctime_text",
+    "ip_location",
+    "user_id",
+];
+
+/// Platform-specific comment CSV column & formatting profile.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommentExportProfile {
+    #[default]
+    BilibiliLegacy,
+    Douyin,
+}
 
 /// Exact column key -> Chinese header mapping for dynamics.
 pub const DYNAMIC_COLUMN_MAPPING: &[(&str, &str)] = &[
@@ -124,11 +166,51 @@ impl CsvExporter {
         columns: Option<&[&str]>,
         include_index: bool,
     ) -> io::Result<bool> {
+        let cols = columns.unwrap_or(DEFAULT_COMMENT_COLUMNS);
+        Self::export_comments_with_mapping(
+            comments,
+            filepath,
+            cols,
+            COMMENT_COLUMN_MAPPING,
+            include_index,
+            false,
+        )
+    }
+
+    /// Export typed [`Comment`] records using a platform-specific [`CommentExportProfile`].
+    pub fn export_comments_with_profile(
+        comments: &[Comment],
+        filepath: impl AsRef<Path>,
+        profile: CommentExportProfile,
+        include_index: bool,
+    ) -> io::Result<bool> {
+        match profile {
+            CommentExportProfile::BilibiliLegacy => {
+                Self::export_comments(comments, filepath, None, include_index)
+            }
+            CommentExportProfile::Douyin => Self::export_comments_with_mapping(
+                comments,
+                filepath,
+                DOUYIN_COMMENT_COLUMNS,
+                DOUYIN_COMMENT_COLUMN_MAPPING,
+                include_index,
+                true,
+            ),
+        }
+    }
+
+    fn export_comments_with_mapping(
+        comments: &[Comment],
+        filepath: impl AsRef<Path>,
+        cols: &[&str],
+        mapping: &[(&str, &str)],
+        include_index: bool,
+        omit_non_positive_parent: bool,
+    ) -> io::Result<bool> {
         if comments.is_empty() {
             log::warn!("没有评论数据可导出");
             return Ok(false);
         }
-        let cols = columns.unwrap_or(DEFAULT_COMMENT_COLUMNS);
         let file = File::create(filepath.as_ref())?;
         let mut buf = BufWriter::new(file);
         buf.write_all(UTF8_BOM)?;
@@ -142,7 +224,7 @@ impl CsvExporter {
             headers.push("index");
         }
         for &col in cols {
-            headers.push(header_for(col, COMMENT_COLUMN_MAPPING));
+            headers.push(header_for(col, mapping));
         }
         writer.write_record(&headers)?;
 
@@ -156,10 +238,14 @@ impl CsvExporter {
                 let cell = match col {
                     "comment_id" => comment.comment_id.to_string(),
                     "root_id" => comment.root_id.to_string(),
-                    "parent_id" => comment
-                        .parent_id
-                        .map(|v| v.to_string())
-                        .unwrap_or_default(),
+                    "parent_id" => {
+                        let effective = if omit_non_positive_parent {
+                            comment.parent_id.filter(|&v| v > 0)
+                        } else {
+                            comment.parent_id
+                        };
+                        effective.map(|v| v.to_string()).unwrap_or_default()
+                    }
                     "is_reply" => {
                         if comment.is_reply {
                             "True".to_string()

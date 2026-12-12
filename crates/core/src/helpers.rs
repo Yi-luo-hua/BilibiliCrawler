@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::sync::LazyLock;
 
+pub use crate::platform::{
+    parse_crawl_target, CommentEncoding, CommentSort, CrawlTarget, Platform,
+};
+
 /// Bilibili comment area `type` constants.
 pub struct ContentType;
 

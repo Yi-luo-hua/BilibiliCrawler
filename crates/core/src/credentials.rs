@@ -18,12 +18,22 @@ pub const ENV_BASE_URL: &str = "BILIBILI_LLM_BASE_URL";
 pub const ENV_MODEL: &str = "BILIBILI_LLM_MODEL";
 pub const ENV_CREDENTIALS_FILE: &str = "BILIBILI_AGENT_CREDENTIALS";
 pub const ENV_COOKIE: &str = "BILIBILI_COOKIE";
+pub const ENV_DOUYIN_COOKIE: &str = "DOUYIN_COOKIE";
 
 pub const PRODUCT_NAME: &str = "BilibiliCrawler";
 pub const REDACTED: &str = "***";
 
 /// Session-bearing cookie names whose values must be scrubbed from logs/manifests.
-pub const COOKIE_SECRET_NAMES: &[&str] = &["SESSDATA", "bili_jct", "sid"];
+pub const COOKIE_SECRET_NAMES: &[&str] = &[
+    "SESSDATA",
+    "bili_jct",
+    "sid",
+    "sessionid",
+    "sessionid_ss",
+    "ttwid",
+    "passport_csrf_token",
+    "odin_tt",
+];
 
 static KNOWN_SECRETS: LazyLock<RwLock<HashSet<String>>> =
     LazyLock::new(|| RwLock::new(HashSet::new()));
@@ -55,6 +65,9 @@ pub fn register_env_secrets() {
     }
     if let Ok(cookie) = env::var(ENV_COOKIE) {
         register_cookie_secrets(&cookie);
+    }
+    if let Ok(douyin_cookie) = env::var(ENV_DOUYIN_COOKIE) {
+        register_cookie_secrets(&douyin_cookie);
     }
 }
 
@@ -119,6 +132,23 @@ pub fn resolve_bilibili_cookie(explicit: &str) -> String {
         explicit_trimmed.to_string()
     } else {
         env::var(ENV_COOKIE)
+            .ok()
+            .map(|v| v.trim().to_string())
+            .unwrap_or_default()
+    };
+    if !cookie.is_empty() {
+        register_cookie_secrets(&cookie);
+    }
+    cookie
+}
+
+/// Resolve the Douyin cookie header: explicit flag wins over `DOUYIN_COOKIE`.
+pub fn resolve_douyin_cookie(explicit: &str) -> String {
+    let explicit_trimmed = explicit.trim();
+    let cookie = if !explicit_trimmed.is_empty() {
+        explicit_trimmed.to_string()
+    } else {
+        env::var(ENV_DOUYIN_COOKIE)
             .ok()
             .map(|v| v.trim().to_string())
             .unwrap_or_default()

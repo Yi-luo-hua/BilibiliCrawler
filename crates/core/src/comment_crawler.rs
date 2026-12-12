@@ -7,6 +7,7 @@ use crate::helpers::{
     parse_input, parse_video_id, validate_bvid, ContentType, ParsedInput,
 };
 use crate::models::{Comment, CrawlError, TargetInfo};
+use crate::platform::Platform;
 use chrono::{Local, TimeZone};
 use regex::Regex;
 use serde_json::Value;
@@ -226,6 +227,20 @@ impl CommentCrawler {
             .unwrap_or_default()
             .to_string();
         let pubdate = json_opt_i64(data.get("pubdate")).filter(|&ts| ts > 0);
+        let canonical_url = if !bvid.is_empty() {
+            Some(format!("https://www.bilibili.com/video/{bvid}"))
+        } else if aid > 0 {
+            Some(format!("https://www.bilibili.com/video/av{aid}"))
+        } else {
+            None
+        };
+        let external_id = if !bvid.is_empty() {
+            Some(bvid.clone())
+        } else if aid > 0 {
+            Some(format!("av{aid}"))
+        } else {
+            None
+        };
         if let Ok(mut guard) = self.target_info.lock() {
             *guard = Some(TargetInfo {
                 bvid,
@@ -233,6 +248,9 @@ impl CommentCrawler {
                 title,
                 owner,
                 pubdate,
+                platform: Some(Platform::Bilibili),
+                external_id,
+                canonical_url,
             });
         }
     }
@@ -845,18 +863,21 @@ pub fn process_comment(
     }
 }
 
+/// Strip common IP location prefixes (`IP属地：`, `属地：`, `来自：`) and whitespace.
+pub fn normalize_ip_location(raw: Option<&str>) -> String {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return String::new();
+    };
+    RE_IP_PREFIX.replace(trimmed, "").trim().to_string()
+}
+
 /// Extract and strip prefix (`IP属地：`, `属地：`, `来自：`) from `reply_control.location`.
 pub fn extract_ip_location(reply: &Value) -> String {
     let raw = reply
         .get("reply_control")
         .and_then(|rc| rc.get("location"))
-        .and_then(Value::as_str)
-        .unwrap_or_default()
-        .trim();
-    if raw.is_empty() {
-        return String::new();
-    }
-    RE_IP_PREFIX.replace(raw, "").trim().to_string()
+        .and_then(Value::as_str);
+    normalize_ip_location(raw)
 }
 
 /// Format a Unix timestamp into local `YYYY-MM-DD HH:MM:SS` (empty string for `<= 0`).
