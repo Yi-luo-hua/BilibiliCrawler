@@ -12,12 +12,25 @@ use serde_json::Value;
 use crate::prompt::{chart_enabled, OrderedCounter};
 use crate::provider_errors::AnalysisError;
 use crate::types::{
-    value_to_i64, value_to_string, AnalysisRecord, ChartDatum, CommentInput, DynamicInput,
+    value_to_i64, value_to_string, AnalysisPlatform, AnalysisRecord, ChartDatum, CommentInput,
+    DynamicInput,
 };
 
-/// Exact warning message when no comment carries an IP location.
+/// Exact warning message when no Bilibili comment carries an IP location.
 pub const NO_LOCATION_WARNING: &str =
     "所有评论都没有 IP 属地，地域分布没有数据（B 站只对已登录的请求返回属地）。";
+
+/// Exact warning message when no Douyin comment carries an IP location.
+pub const DOUYIN_NO_LOCATION_WARNING: &str =
+    "所有评论都没有 IP 属地，地域分布没有数据（部分抖音评论或接口未返回 IP 属地）。";
+
+/// Return the platform-specific warning message when all comments lack IP location.
+pub fn no_location_warning_for(platform: AnalysisPlatform) -> &'static str {
+    match platform {
+        AnalysisPlatform::Bilibili => NO_LOCATION_WARNING,
+        AnalysisPlatform::Douyin => DOUYIN_NO_LOCATION_WARNING,
+    }
+}
 
 /// All 34 normalized domestic province/municipality/SAR names.
 pub const DOMESTIC_REGIONS: &[&str] = &[
@@ -172,9 +185,26 @@ pub fn normalize_region(value: Option<&str>) -> (String, bool) {
     (aliased.to_string(), false)
 }
 
-/// Convert a `CommentInput` into a normalized `AnalysisRecord`.
+/// Convert a `CommentInput` into a normalized `AnalysisRecord` (defaults to Bilibili).
 pub fn comment_to_record(comment: &CommentInput) -> AnalysisRecord {
+    comment_to_record_for(comment, AnalysisPlatform::Bilibili)
+}
+
+/// Convert a `CommentInput` into a platform-aware normalized `AnalysisRecord`.
+pub fn comment_to_record_for(
+    comment: &CommentInput,
+    platform: AnalysisPlatform,
+) -> AnalysisRecord {
     let raw_content = value_to_string(&comment.content);
+    let content = match platform {
+        AnalysisPlatform::Bilibili => strip_reply_prefix(&raw_content),
+        AnalysisPlatform::Douyin => raw_content.trim().to_string(),
+    };
+    let user_level = if platform.supports_user_level() {
+        normalize_user_level(&comment.user_level)
+    } else {
+        None
+    };
     AnalysisRecord {
         id: value_to_string(&comment.comment_id),
         record_type: if comment.is_reply {
@@ -182,13 +212,13 @@ pub fn comment_to_record(comment: &CommentInput) -> AnalysisRecord {
         } else {
             "comment".to_string()
         },
-        content: strip_reply_prefix(&raw_content),
+        content,
         likes: value_to_i64(&comment.like_count),
         replies: value_to_i64(&comment.reply_count),
         timestamp: value_to_i64(&comment.ctime),
         time_text: value_to_string(&comment.ctime_text),
         ip_location: value_to_string(&comment.ip_location),
-        user_level: normalize_user_level(&comment.user_level),
+        user_level,
         username: value_to_string(&comment.username),
         forwards: 0,
     }
@@ -219,18 +249,32 @@ pub fn dynamic_to_record(dynamic: &DynamicInput) -> AnalysisRecord {
     }
 }
 
-/// Build filtered non-empty `AnalysisRecord`s from typed comments and dynamics.
+/// Build filtered non-empty `AnalysisRecord`s from typed comments and dynamics (defaults to Bilibili).
 pub fn build_records(
     comments: &[CommentInput],
     dynamics: &[DynamicInput],
     source: &str,
+) -> Result<Vec<AnalysisRecord>, AnalysisError> {
+    build_records_for(comments, dynamics, source, AnalysisPlatform::Bilibili)
+}
+
+/// Build platform-aware filtered non-empty `AnalysisRecord`s from typed comments and dynamics.
+pub fn build_records_for(
+    comments: &[CommentInput],
+    dynamics: &[DynamicInput],
+    source: &str,
+    platform: AnalysisPlatform,
 ) -> Result<Vec<AnalysisRecord>, AnalysisError> {
     if !matches!(source, "comments" | "dynamics" | "all") {
         return Err(AnalysisError::failed("未知分析数据源"));
     }
     let mut records = Vec::new();
     if matches!(source, "comments" | "all") {
-        records.extend(comments.iter().map(comment_to_record));
+        records.extend(
+            comments
+                .iter()
+                .map(|comment| comment_to_record_for(comment, platform)),
+        );
     }
     if matches!(source, "dynamics" | "all") {
         records.extend(dynamics.iter().map(dynamic_to_record));
@@ -239,11 +283,21 @@ pub fn build_records(
     Ok(records)
 }
 
-/// Build records directly from raw JSON `Value` slices.
+/// Build records directly from raw JSON `Value` slices (defaults to Bilibili).
 pub fn build_records_from_values(
     comments: &[Value],
     dynamics: &[Value],
     source: &str,
+) -> Result<Vec<AnalysisRecord>, AnalysisError> {
+    build_records_from_values_for(comments, dynamics, source, AnalysisPlatform::Bilibili)
+}
+
+/// Build platform-aware records directly from raw JSON `Value` slices.
+pub fn build_records_from_values_for(
+    comments: &[Value],
+    dynamics: &[Value],
+    source: &str,
+    platform: AnalysisPlatform,
 ) -> Result<Vec<AnalysisRecord>, AnalysisError> {
     let typed_comments: Vec<CommentInput> = comments
         .iter()
@@ -253,7 +307,7 @@ pub fn build_records_from_values(
         .iter()
         .filter_map(|v| serde_json::from_value(v.clone()).ok())
         .collect();
-    build_records(&typed_comments, &typed_dynamics, source)
+    build_records_for(&typed_comments, &typed_dynamics, source, platform)
 }
 
 fn record_dedupe_key(item: &AnalysisRecord) -> String {
@@ -386,11 +440,23 @@ pub fn build_local_layers(
     selected: &[AnalysisRecord],
     chart_keys: &[String],
 ) -> LocalLayers {
+    build_local_layers_for(records, selected, chart_keys, AnalysisPlatform::Bilibili)
+}
+
+/// Platform-aware local chart aggregation layers.
+pub fn build_local_layers_for(
+    records: &[AnalysisRecord],
+    selected: &[AnalysisRecord],
+    chart_keys: &[String],
+    platform: AnalysisPlatform,
+) -> LocalLayers {
     let mut time_buckets: BTreeMap<String, (i64, i64)> = BTreeMap::new();
     let mut region = OrderedCounter::default();
     let mut overseas_region = OrderedCounter::default();
     let mut user_levels = OrderedCounter::default();
     let mut content_types = OrderedCounter::default();
+    let supports_levels = platform.supports_user_level();
+    let mut has_user_levels = false;
 
     for item in records {
         let day = day_label(item);
@@ -409,9 +475,12 @@ pub fn build_local_layers(
             }
         }
 
-        if let Some(level) = item.user_level {
-            if (1..=6).contains(&level) {
-                user_levels.inc(format!("Lv{level}"));
+        if supports_levels {
+            if let Some(level) = item.user_level {
+                if (1..=6).contains(&level) {
+                    has_user_levels = true;
+                    user_levels.inc(format!("Lv{level}"));
+                }
             }
         }
 
@@ -459,7 +528,7 @@ pub fn build_local_layers(
         } else {
             Vec::new()
         },
-        user_level_counts: if chart_enabled(chart_keys, "level_distribution") {
+        user_level_counts: if has_user_levels && chart_enabled(chart_keys, "level_distribution") {
             user_levels.to_ordered_items(&level_order, true)
         } else {
             Vec::new()

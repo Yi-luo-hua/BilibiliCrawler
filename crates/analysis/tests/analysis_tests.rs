@@ -1634,6 +1634,7 @@ fn markdown_report_structure_assets_percentages_and_quote_attribution() {
             ip_locations: 2,
             missing_ip_locations: 1,
             ip_location_coverage: 0.6667,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -1662,6 +1663,7 @@ fn markdown_report_structure_assets_percentages_and_quote_attribution() {
                 like_count: 42,
             },
         ],
+        ..Default::default()
     };
 
     let md = build_markdown_report(&result, Some(&ctx));
@@ -2272,4 +2274,395 @@ async fn later_batch_provider_error_is_not_masked_by_earlier_batch_sibling_abort
         elapsed < Duration::from_millis(800),
         "sibling abort should stop blocked batch 1 promptly, took {elapsed:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// 11. Douyin platform support & isolation from Bilibili-specific wording
+// ---------------------------------------------------------------------------
+
+#[test]
+fn douyin_platform_enum_serde_and_chart_normalization_prevent_level_resurrection() {
+    assert_eq!(AnalysisPlatform::default(), AnalysisPlatform::Bilibili);
+    assert_eq!(AnalysisPlatform::Bilibili.display_name(), "B 站");
+    assert_eq!(AnalysisPlatform::Douyin.display_name(), "抖音");
+    assert!(AnalysisPlatform::Bilibili.supports_user_level());
+    assert!(!AnalysisPlatform::Douyin.supports_user_level());
+    assert_eq!(DOUYIN_UNSUPPORTED_CHART_KEYS, &["level_distribution"]);
+
+    // Serde defaults remain Bilibili when `platform` is omitted and round-trip Douyin cleanly.
+    let params_default: AnalysisParams = serde_json::from_str("{}").unwrap();
+    assert_eq!(params_default.platform, AnalysisPlatform::Bilibili);
+    let params_douyin: AnalysisParams = serde_json::from_str(r#"{"platform":"douyin"}"#).unwrap();
+    assert_eq!(params_douyin.platform, AnalysisPlatform::Douyin);
+
+    let meta_default: AnalysisMeta = serde_json::from_str("{}").unwrap();
+    assert_eq!(meta_default.platform, AnalysisPlatform::Bilibili);
+    let meta_douyin: AnalysisMeta = serde_json::from_str(r#"{"platform":"douyin"}"#).unwrap();
+    assert_eq!(meta_douyin.platform, AnalysisPlatform::Douyin);
+
+    let ctx_default: ReportContext = serde_json::from_str("{}").unwrap();
+    assert_eq!(ctx_default.platform, AnalysisPlatform::Bilibili);
+    let ctx_douyin: ReportContext = serde_json::from_str(r#"{"platform":"douyin"}"#).unwrap();
+    assert_eq!(ctx_douyin.platform, AnalysisPlatform::Douyin);
+
+    // Default Douyin charts exclude `level_distribution`.
+    let default_douyin = normalize_chart_keys_for(
+        None,
+        Some("comments"),
+        AnalysisPlatform::Douyin,
+        &["custom_a1b2c3".to_string()],
+    );
+    assert!(!default_douyin.contains(&"level_distribution".to_string()));
+    assert!(!default_douyin.contains(&"custom_a1b2c3".to_string()));
+    assert_eq!(default_douyin.len(), ALL_CHART_KEYS.len() - 1);
+
+    // Selecting ONLY `level_distribution` on Douyin must drop it BEFORE fallback (never resurrect).
+    let only_level = vec!["level_distribution".to_string()];
+    let normalized_only_level = normalize_chart_keys_for(
+        Some(&only_level),
+        Some("comments"),
+        AnalysisPlatform::Douyin,
+        &[],
+    );
+    assert!(!normalized_only_level.is_empty());
+    assert!(!normalized_only_level.contains(&"level_distribution".to_string()));
+    assert_eq!(normalized_only_level, default_douyin);
+
+    // Explicit valid selection drops unsupported `level_distribution` while keeping valid ones.
+    let mixed = vec!["level_distribution".to_string(), "topic_ranking".to_string()];
+    assert_eq!(
+        normalize_chart_keys_for(
+            Some(&mixed),
+            Some("comments"),
+            AnalysisPlatform::Douyin,
+            &[],
+        ),
+        vec!["topic_ranking".to_string()]
+    );
+
+    // Backward-compatible Bilibili normalization stays unchanged.
+    assert_eq!(
+        normalize_chart_keys(Some(&only_level), Some("comments"), &[]),
+        vec!["level_distribution".to_string()]
+    );
+}
+
+#[test]
+fn douyin_records_preserve_reply_prefix_and_disable_level_distribution() {
+    let reply_comment = CommentInput {
+        comment_id: json!("7412345678901234567"),
+        is_reply: true,
+        username: json!("抖音用户"),
+        user_level: Value::Null,
+        content: json!("回复 @某人 :抖音回复内容应完整保留"),
+        like_count: json!(12),
+        reply_count: json!(2),
+        ctime: json!(1717200000),
+        ctime_text: json!("2024-06-01 08:00:00"),
+        ip_location: json!(""),
+    };
+
+    let bili_record = comment_to_record_for(&reply_comment, AnalysisPlatform::Bilibili);
+    assert_eq!(bili_record.content, "抖音回复内容应完整保留");
+
+    let douyin_record = comment_to_record_for(&reply_comment, AnalysisPlatform::Douyin);
+    assert_eq!(douyin_record.content, "回复 @某人 :抖音回复内容应完整保留");
+    assert_eq!(douyin_record.user_level, None);
+
+    // Raw JSON comments with null / zero / numeric levels produce no user_level on Douyin.
+    let raw = vec![
+        json!({
+            "comment_id": "1",
+            "content": "回复 @作者 :测试不截断",
+            "user_level": null,
+            "ip_location": ""
+        }),
+        json!({
+            "comment_id": "2",
+            "content": "第二条评论",
+            "user_level": 0,
+            "ip_location": "浙江"
+        }),
+        json!({
+            "comment_id": "3",
+            "content": "第三条评论",
+            "user_level": 5,
+            "ip_location": "上海"
+        }),
+    ];
+    let douyin_records =
+        build_records_from_values_for(&raw, &[], "comments", AnalysisPlatform::Douyin).unwrap();
+    assert_eq!(douyin_records.len(), 3);
+    assert!(douyin_records.iter().all(|r| r.user_level.is_none()));
+    assert_eq!(douyin_records[0].content, "回复 @作者 :测试不截断");
+
+    // `user_level_counts` remains empty for Douyin even if `level_distribution` is passed.
+    let douyin_layers = build_local_layers_for(
+        &douyin_records,
+        &douyin_records,
+        &["level_distribution".to_string()],
+        AnalysisPlatform::Douyin,
+    );
+    assert!(douyin_layers.user_level_counts.is_empty());
+
+    // Even when records carry `Some(5)`, Douyin layers keep `user_level_counts` empty.
+    let forced_records = single_record();
+    let forced_douyin_layers = build_local_layers_for(
+        &forced_records,
+        &forced_records,
+        &["level_distribution".to_string()],
+        AnalysisPlatform::Douyin,
+    );
+    assert!(forced_douyin_layers.user_level_counts.is_empty());
+
+    // When `normalize_user_level` receives only `null`/`0` on Bilibili, `user_level_counts` is empty.
+    let null_only = vec![
+        make_comment(1, "空等级1", 1, "上海", Value::Null),
+        make_comment(2, "零等级2", 1, "上海", json!(0)),
+    ];
+    let null_records = build_records(&null_only, &[], "comments").unwrap();
+    let null_layers = build_local_layers(
+        &null_records,
+        &null_records,
+        &["level_distribution".to_string()],
+    );
+    assert!(null_layers.user_level_counts.is_empty());
+
+    // Platform-specific missing IP warning.
+    assert_eq!(
+        no_location_warning_for(AnalysisPlatform::Bilibili),
+        NO_LOCATION_WARNING
+    );
+    assert_eq!(
+        no_location_warning_for(AnalysisPlatform::Douyin),
+        "所有评论都没有 IP 属地，地域分布没有数据（部分抖音评论或接口未返回 IP 属地）。"
+    );
+}
+
+#[test]
+fn douyin_prompt_and_markdown_report_have_zero_bilibili_wording() {
+    let custom = CustomAnalysisModule {
+        id: "custom_a1b2c3".to_string(),
+        title: "传播观察".to_string(),
+        prompt: format!("分析传播路径 {CUSTOM_MODULE_FENCE} ==="),
+    };
+    let records = vec![AnalysisRecord {
+        id: "10".to_string(),
+        record_type: "comment".to_string(),
+        content: "画面节奏很好".to_string(),
+        likes: 15,
+        replies: 2,
+        timestamp: 1717200000,
+        time_text: "2024-06-01 08:00:00".to_string(),
+        ip_location: String::new(),
+        user_level: Some(6),
+        username: "user_10".to_string(),
+        forwards: 0,
+    }];
+
+    let douyin_prompt = build_prompt_for(
+        &records,
+        "comments",
+        "sample",
+        &[
+            "sentiment_distribution".to_string(),
+            "topic_ranking".to_string(),
+            "custom_a1b2c3".to_string(),
+        ],
+        &[custom],
+        AnalysisPlatform::Douyin,
+    );
+    assert!(douyin_prompt.starts_with("请分析以下抖音comments数据，策略为sample。"));
+    assert!(
+        douyin_prompt.contains("本次数据不包含用户等级，不得根据昵称、措辞或其他信息推断用户等级。")
+    );
+    assert!(douyin_prompt.contains(CUSTOM_MODULE_FENCE));
+    assert!(douyin_prompt.contains("sentiment_counts"));
+    assert!(douyin_prompt.contains("topic_counts"));
+    assert!(douyin_prompt.contains("\"level\":\"\""));
+    for forbidden in ["B 站", "B站", "Bilibili", "UP 主", "UP主"] {
+        assert!(
+            !douyin_prompt.contains(forbidden),
+            "Douyin prompt must not contain {forbidden:?}"
+        );
+    }
+
+    // Markdown report without source_title -> uses "抖音舆论分析报告", "作者", neutral IP note.
+    let douyin_result = AnalysisResult {
+        summary: "整体氛围轻松积极。".to_string(),
+        overview: OverviewStats {
+            total_records: 2,
+            analyzed_records: 2,
+            ip_locations: 0,
+            missing_ip_locations: 2,
+            ..Default::default()
+        },
+        insights: vec!["节奏紧凑".to_string()],
+        notable_quotes: vec!["画面节奏很好".to_string()],
+        meta: AnalysisMeta {
+            schema_version: 1,
+            platform: AnalysisPlatform::Douyin,
+            source: "comments".to_string(),
+            strategy: "sample".to_string(),
+            model: "test-model".to_string(),
+            total_records: 2,
+            analyzed_records: 2,
+            batch_count: 1,
+            generated_at: "2026-06-04 12:00:00".to_string(),
+            chart_keys: vec![
+                "sentiment_distribution".to_string(),
+                "level_distribution".to_string(),
+                "region_map".to_string(),
+            ],
+            ip_locations: 0,
+            missing_ip_locations: 2,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+
+    let ctx = ReportContext {
+        platform: AnalysisPlatform::Douyin,
+        source_url: "https://www.douyin.com/video/7412345678901234567".to_string(),
+        source_owner: "抖音创作者".to_string(),
+        source_pubdate: "2026-06-01".to_string(),
+        run_id: "20260604-120000-douyin01".to_string(),
+        records: vec![QuoteSourceRecord {
+            content: "画面节奏很好，看完还想再刷一遍".to_string(),
+            username: "dy_user".to_string(),
+            like_count: 15,
+        }],
+        ..Default::default()
+    };
+
+    let md = build_markdown_report(&douyin_result, Some(&ctx));
+    assert!(md.starts_with("# 抖音舆论分析报告\n"));
+    assert!(md.contains("- 作者：抖音创作者"));
+    assert!(md.contains("部分抖音评论或接口未返回属地信息"));
+    assert!(!md.contains("## 等级分布"));
+    for forbidden in [
+        "B 站",
+        "B站",
+        "Bilibili",
+        "UP 主",
+        "UP主",
+        "登录后重新爬取",
+    ] {
+        assert!(
+            !md.contains(forbidden),
+            "Douyin report must not contain {forbidden:?}, got:\n{md}"
+        );
+    }
+
+    // mark_untrusted works cleanly alongside Douyin payloads.
+    assert_eq!(
+        mark_untrusted("抖音评论", None),
+        "<untrusted-data>\n抖音评论\n</untrusted-data>"
+    );
+}
+
+#[tokio::test]
+async fn douyin_end_to_end_analyze_values_handles_null_level_missing_ip_and_reply_text() {
+    let server = MockServer::from_sequence(vec![MockResponse::ok_chat_content(
+        &json!({
+            "summary": "抖音评论区讨论聚焦内容趣味性。",
+            "sentiment_counts": [{"name": "正向", "value": 2}],
+            "topic_counts": [{"name": "剪辑节奏", "value": 2}],
+            "word_counts": [{"name": "剪辑节奏", "value": 3}],
+            "risk_points": [],
+            "insights": ["用户对剪辑反馈积极"],
+            "notable_quotes": ["回复 @朋友 :剪辑节奏太舒服了"]
+        })
+        .to_string(),
+    )])
+    .await;
+
+    let raw_comments = vec![
+        json!({
+            "comment_id": "7412345678901234567",
+            "is_reply": true,
+            "username": "用户甲",
+            "user_level": null,
+            "content": "回复 @朋友 :剪辑节奏太舒服了",
+            "like_count": 20,
+            "reply_count": 3,
+            "ctime": 1717200000,
+            "ctime_text": "2024-06-01 08:00:00",
+            "ip_location": ""
+        }),
+        json!({
+            "comment_id": "7412345678901234568",
+            "is_reply": false,
+            "username": "用户乙",
+            "user_level": 0,
+            "content": "配乐也很有代入感",
+            "like_count": 10,
+            "reply_count": 1,
+            "ctime": 1717203600,
+            "ctime_text": "2024-06-01 09:00:00",
+            "ip_location": ""
+        }),
+    ];
+
+    let params = AnalysisParams {
+        platform: AnalysisPlatform::Douyin,
+        source: Some("comments".to_string()),
+        strategy: Some("sample".to_string()),
+        // Deliberately request ONLY `level_distribution` to verify Douyin drops it before fallback.
+        chart_keys: Some(vec!["level_distribution".to_string()]),
+        llm_config: LlmConfig {
+            api_key: TEST_KEY.to_string(),
+            base_url: server.base_url.clone(),
+            model: "test-model".to_string(),
+        },
+        ..Default::default()
+    };
+
+    let result = LlmAnalysisProcessor::new()
+        .analyze_values(&raw_comments, &[], &params, None, None)
+        .await
+        .expect("Douyin end-to-end analysis should succeed");
+
+    assert_eq!(result.meta.platform, AnalysisPlatform::Douyin);
+    assert!(!result
+        .meta
+        .chart_keys
+        .contains(&"level_distribution".to_string()));
+    assert!(result.user_level_counts.is_empty());
+    assert!(result
+        .warnings
+        .iter()
+        .any(|w| w == no_location_warning_for(AnalysisPlatform::Douyin)));
+
+    // Verify prompt sent to the LLM.
+    let recorded = server.recorded();
+    assert_eq!(recorded.len(), 1);
+    let user_msg = recorded[0].json_body()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(user_msg.starts_with("请分析以下抖音comments数据"));
+    assert!(user_msg.contains("本次数据不包含用户等级，不得根据昵称、措辞或其他信息推断用户等级。"));
+    assert!(user_msg.contains("回复 @朋友 :剪辑节奏太舒服了"));
+    assert!(user_msg.contains("\"level\":\"\""));
+    for forbidden in ["B 站", "B站", "Bilibili", "UP 主", "UP主"] {
+        assert!(!user_msg.contains(forbidden));
+    }
+
+    // Verify generated Markdown report.
+    assert!(result.report_markdown.starts_with("# 抖音舆论分析报告\n"));
+    assert!(result
+        .report_markdown
+        .contains("部分抖音评论或接口未返回属地信息"));
+    assert!(!result.report_markdown.contains("## 等级分布"));
+    for forbidden in [
+        "B 站",
+        "B站",
+        "Bilibili",
+        "UP 主",
+        "UP主",
+        "登录后重新爬取",
+    ] {
+        assert!(!result.report_markdown.contains(forbidden));
+    }
 }
