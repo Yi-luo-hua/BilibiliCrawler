@@ -4,12 +4,28 @@
 
 use std::collections::HashMap;
 
-use crate::prompt::{normalize_chart_keys, normalize_custom_modules};
-use crate::types::{AnalysisResult, ChartDatum, QuoteSourceRecord, ReportContext};
+use crate::prompt::{normalize_chart_keys_for, normalize_custom_modules};
+use crate::types::{
+    AnalysisPlatform, AnalysisResult, ChartDatum, QuoteSourceRecord, ReportContext,
+};
+
+fn resolve_report_platform(
+    result: &AnalysisResult,
+    context: Option<&ReportContext>,
+) -> AnalysisPlatform {
+    if result.meta.platform == AnalysisPlatform::Douyin
+        || context.map(|ctx| ctx.platform) == Some(AnalysisPlatform::Douyin)
+    {
+        AnalysisPlatform::Douyin
+    } else {
+        result.meta.platform
+    }
+}
 
 /// Build the full Markdown report from an `AnalysisResult` and optional provenance/asset context.
 pub fn build_markdown_report(result: &AnalysisResult, context: Option<&ReportContext>) -> String {
     let meta = &result.meta;
+    let platform = resolve_report_platform(result, context);
     let custom_modules = normalize_custom_modules(&meta.custom_modules);
     let custom_titles: HashMap<String, String> = custom_modules
         .iter()
@@ -26,7 +42,7 @@ pub fn build_markdown_report(result: &AnalysisResult, context: Option<&ReportCon
     } else {
         Some(meta.source.as_str())
     };
-    let chart_keys = normalize_chart_keys(requested_keys, source_opt, &custom_ids);
+    let chart_keys = normalize_chart_keys_for(requested_keys, source_opt, platform, &custom_ids);
 
     let mut assets_by_key: HashMap<&str, &str> = HashMap::new();
     if let Some(ctx) = context {
@@ -48,7 +64,10 @@ pub fn build_markdown_report(result: &AnalysisResult, context: Option<&ReportCon
     let title = if !source_title.is_empty() {
         format!("舆论分析报告：{source_title}")
     } else {
-        "Bilibili 舆论分析报告".to_string()
+        match platform {
+            AnalysisPlatform::Bilibili => "Bilibili 舆论分析报告".to_string(),
+            AnalysisPlatform::Douyin => "抖音舆论分析报告".to_string(),
+        }
     };
 
     let ip_total = meta.ip_locations + meta.missing_ip_locations;
@@ -91,7 +110,11 @@ pub fn build_markdown_report(result: &AnalysisResult, context: Option<&ReportCon
         lines.push(format!("- 数据来源：{primary}{suffix}"));
     }
     if !source_owner.is_empty() {
-        lines.push(format!("- UP 主：{source_owner}"));
+        let owner_label = match platform {
+            AnalysisPlatform::Bilibili => "UP 主",
+            AnalysisPlatform::Douyin => "作者",
+        };
+        lines.push(format!("- {owner_label}：{source_owner}"));
     }
     if !source_pubdate.is_empty() {
         lines.push(format!("- 发布时间：{source_pubdate}"));
@@ -138,7 +161,7 @@ pub fn build_markdown_report(result: &AnalysisResult, context: Option<&ReportCon
                 lines.push("### 国内 / 地图数据".to_string());
                 let domestic = items_lines(&result.region_counts);
                 if domestic.is_empty() {
-                    lines.push(no_region_line(result));
+                    lines.push(no_region_line_for(result, platform));
                 } else {
                     lines.extend(domestic);
                 }
@@ -292,6 +315,11 @@ fn time_trend_lines(items: &[ChartDatum]) -> Vec<String> {
 
 /// Explanation line rendered when domestic `region_counts` is empty.
 pub fn no_region_line(result: &AnalysisResult) -> String {
+    no_region_line_for(result, result.meta.platform)
+}
+
+/// Platform-aware explanation line rendered when domestic `region_counts` is empty.
+pub fn no_region_line_for(result: &AnalysisResult, platform: AnalysisPlatform) -> String {
     let covered = if result.meta.ip_locations > 0 {
         result.meta.ip_locations
     } else {
@@ -300,7 +328,10 @@ pub fn no_region_line(result: &AnalysisResult) -> String {
     if covered > 0 {
         "- 暂无（评论有属地，但没有可归类到国内省份的记录）".to_string()
     } else {
-        "- 暂无：本次运行没有获取到任何评论 IP 属地（B 站只对已登录的请求返回属地，登录后重新爬取可获取）".to_string()
+        match platform {
+            AnalysisPlatform::Bilibili => "- 暂无：本次运行没有获取到任何评论 IP 属地（B 站只对已登录的请求返回属地，登录后重新爬取可获取）".to_string(),
+            AnalysisPlatform::Douyin => "- 暂无：本次运行没有获取到任何评论 IP 属地（部分抖音评论或接口未返回属地信息）".to_string(),
+        }
     }
 }
 

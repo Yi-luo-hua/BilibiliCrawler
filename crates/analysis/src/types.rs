@@ -50,7 +50,31 @@ pub const DYNAMICS_UNSUPPORTED_CHART_KEYS: &[&str] = &[
     "deep_analysis",
 ];
 
+pub const DOUYIN_UNSUPPORTED_CHART_KEYS: &[&str] = &["level_distribution"];
+
 pub const SENTIMENT_KEYS: &[&str] = &["sentiment_distribution"];
+
+/// Content platform targeted by opinion analysis.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalysisPlatform {
+    #[default]
+    Bilibili,
+    Douyin,
+}
+
+impl AnalysisPlatform {
+    pub fn display_name(&self) -> &'static str {
+        match self {
+            Self::Bilibili => "B 站",
+            Self::Douyin => "抖音",
+        }
+    }
+
+    pub fn supports_user_level(&self) -> bool {
+        matches!(self, Self::Bilibili)
+    }
+}
 
 /// Machine-readable error codes matching `bilibili_crawler.service.models.ErrorCode`.
 pub struct ErrorCode;
@@ -222,6 +246,8 @@ pub struct CustomAnalysisModule {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AnalysisParams {
     #[serde(default)]
+    pub platform: AnalysisPlatform,
+    #[serde(default)]
     pub source: Option<String>,
     #[serde(default)]
     pub strategy: Option<String>,
@@ -354,6 +380,8 @@ pub struct DeepAnalysis {
 pub struct AnalysisMeta {
     #[serde(default = "default_schema_version")]
     pub schema_version: u32,
+    #[serde(default)]
+    pub platform: AnalysisPlatform,
     #[serde(default)]
     pub source: String,
     #[serde(default)]
@@ -527,15 +555,25 @@ pub struct QuoteSourceRecord {
 }
 
 /// Provenance and asset context passed to Markdown report rendering.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReportContext {
+    #[serde(default)]
+    pub platform: AnalysisPlatform,
+    #[serde(default)]
     pub chart_assets: Vec<ChartAssetRef>,
+    #[serde(default)]
     pub asset_dir_name: String,
+    #[serde(default)]
     pub source_url: String,
+    #[serde(default)]
     pub source_title: String,
+    #[serde(default)]
     pub source_owner: String,
+    #[serde(default)]
     pub source_pubdate: String,
+    #[serde(default)]
     pub run_id: String,
+    #[serde(default)]
     pub records: Vec<QuoteSourceRecord>,
 }
 

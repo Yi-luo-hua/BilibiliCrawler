@@ -18,12 +18,12 @@ use serde_json::{json, Map, Value};
 use tokio::sync::Semaphore;
 
 use crate::aggregation::{
-    build_local_layers, build_records, build_records_from_values, chunk_records, location_stats,
-    select_records, NO_LOCATION_WARNING,
+    build_local_layers_for, build_records_for, build_records_from_values_for, chunk_records,
+    location_stats, no_location_warning_for, select_records,
 };
 use crate::prompt::{
-    build_prompt, chart_enabled, fallback_summary_points, json_strings, merge_llm_results,
-    normalize_chart_keys, normalize_custom_modules, normalize_custom_modules_capped,
+    build_prompt_for, chart_enabled, fallback_summary_points, json_strings, merge_llm_results,
+    normalize_chart_keys_for, normalize_custom_modules, normalize_custom_modules_capped,
     normalize_source, parse_json_object, CUSTOM_MODULE_ACTIVE_LIMIT, SYSTEM_PROMPT_BATCH,
     SYSTEM_PROMPT_SUMMARY,
 };
@@ -32,9 +32,9 @@ use crate::provider_errors::{
 };
 use crate::report::build_markdown_report;
 use crate::types::{
-    value_to_string, AnalysisMeta, AnalysisParams, AnalysisRecord, AnalysisResult, CancelToken,
-    CommentInput, CustomAnalysisModule, DynamicInput, ErrorCode, DEFAULT_BATCH_SIZE,
-    DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL,
+    value_to_string, AnalysisMeta, AnalysisParams, AnalysisPlatform, AnalysisRecord,
+    AnalysisResult, CancelToken, CommentInput, CustomAnalysisModule, DynamicInput, ErrorCode,
+    DEFAULT_BATCH_SIZE, DEFAULT_CONNECT_TIMEOUT_SECS, DEFAULT_LLM_BASE_URL, DEFAULT_LLM_MODEL,
     DEFAULT_MAX_CONCURRENCY, DEFAULT_PROGRESS_INTERVAL_MS, DEFAULT_READ_TIMEOUT_SECS,
     DEFAULT_SAMPLE_SIZE,
 };
@@ -133,7 +133,7 @@ impl LlmAnalysisProcessor {
         cancel: Option<CancelToken>,
     ) -> Result<AnalysisResult, AnalysisError> {
         let source = normalize_source(comments.len(), dynamics.len(), params.source.as_deref());
-        let records = build_records(comments, dynamics, &source)?;
+        let records = build_records_for(comments, dynamics, &source, params.platform)?;
         self.analyze_records(
             records,
             comments.len(),
@@ -156,7 +156,7 @@ impl LlmAnalysisProcessor {
         cancel: Option<CancelToken>,
     ) -> Result<AnalysisResult, AnalysisError> {
         let source = normalize_source(comments.len(), dynamics.len(), params.source.as_deref());
-        let records = build_records_from_values(comments, dynamics, &source)?;
+        let records = build_records_from_values_for(comments, dynamics, &source, params.platform)?;
         self.analyze_records(
             records,
             comments.len(),
@@ -206,9 +206,14 @@ impl LlmAnalysisProcessor {
         } else {
             normalize_custom_modules(raw_custom)
         };
+        let platform = params.platform;
         let custom_ids: Vec<String> = custom_modules.iter().map(|m| m.id.clone()).collect();
-        let chart_keys =
-            normalize_chart_keys(params.chart_keys.as_deref(), Some(&source), &custom_ids);
+        let chart_keys = normalize_chart_keys_for(
+            params.chart_keys.as_deref(),
+            Some(&source),
+            platform,
+            &custom_ids,
+        );
         let active_modules: Vec<CustomAnalysisModule> = custom_modules
             .into_iter()
             .filter(|item| chart_enabled(&chart_keys, &item.id))
@@ -368,6 +373,7 @@ impl LlmAnalysisProcessor {
                     &strategy,
                     &chart_keys,
                     &active_modules,
+                    platform,
                     timeouts,
                     &batch_cancel,
                     Some(progress_fn),
@@ -464,7 +470,7 @@ impl LlmAnalysisProcessor {
         check_cancelled(&cancel_token)?;
         emitter.emit("正在汇总分析结果", 86);
 
-        let local_layers = build_local_layers(&records, &selected, &chart_keys);
+        let local_layers = build_local_layers_for(&records, &selected, &chart_keys, platform);
         check_cancelled(&cancel_token)?;
 
         let loc_stats = location_stats(&records);
@@ -473,7 +479,9 @@ impl LlmAnalysisProcessor {
         merged.overview.ip_location_coverage = loc_stats.ip_location_coverage;
 
         if chart_enabled(&chart_keys, "region_map") && loc_stats.ip_locations == 0 {
-            merged.warnings.push(NO_LOCATION_WARNING.to_string());
+            merged
+                .warnings
+                .push(no_location_warning_for(platform).to_string());
         }
         if chart_enabled(&chart_keys, "word_cloud") && merged.word_counts.is_empty() {
             merged.word_counts = build_word_counts(&selected);
@@ -484,6 +492,7 @@ impl LlmAnalysisProcessor {
         let elapsed_seconds = (started_at.elapsed().as_secs_f64() * 10.0).round() / 10.0;
         let meta = AnalysisMeta {
             schema_version: 1,
+            platform,
             source,
             strategy,
             model,
@@ -562,6 +571,36 @@ impl LlmAnalysisProcessor {
         custom_modules: &[CustomAnalysisModule],
         cancel: Option<&CancelToken>,
     ) -> Result<Map<String, Value>, AnalysisError> {
+        self.call_llm_for(
+            base_url,
+            api_key,
+            model,
+            records,
+            source,
+            strategy,
+            chart_keys,
+            custom_modules,
+            AnalysisPlatform::Bilibili,
+            cancel,
+        )
+        .await
+    }
+
+    /// Platform-aware low-level single-batch LLM call.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn call_llm_for(
+        &self,
+        base_url: &str,
+        api_key: &str,
+        model: &str,
+        records: &[AnalysisRecord],
+        source: &str,
+        strategy: &str,
+        chart_keys: &[String],
+        custom_modules: &[CustomAnalysisModule],
+        platform: AnalysisPlatform,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Map<String, Value>, AnalysisError> {
         let fallback_cancel = CancelToken::new();
         let cancel_ref = cancel.unwrap_or(&fallback_cancel);
         let timeouts = RequestTimeouts {
@@ -579,6 +618,7 @@ impl LlmAnalysisProcessor {
             strategy,
             chart_keys,
             custom_modules,
+            platform,
             timeouts,
             cancel_ref,
             None,
@@ -643,12 +683,14 @@ async fn call_batch_llm(
     strategy: &str,
     chart_keys: &[String],
     custom_modules: &[CustomAnalysisModule],
+    platform: AnalysisPlatform,
     timeouts: RequestTimeouts,
     cancel: &CancelToken,
     request_progress: Option<RequestProgressCallback>,
 ) -> Result<Map<String, Value>, AnalysisError> {
     let endpoint = format!("{}/chat/completions", base_url.trim_end_matches('/'));
-    let user_prompt = build_prompt(records, source, strategy, chart_keys, custom_modules);
+    let user_prompt =
+        build_prompt_for(records, source, strategy, chart_keys, custom_modules, platform);
     let mut payload = Map::new();
     payload.insert("model".to_string(), json!(model));
     payload.insert(

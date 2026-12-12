@@ -11,9 +11,9 @@ use serde_json::{json, Map, Value};
 
 use crate::provider_errors::AnalysisError;
 use crate::types::{
-    safe_non_negative_i64, value_to_string, AnalysisRecord, ChartDatum, CustomAnalysisModule,
-    DeepAnalysis, ErrorCode, OverviewStats, ALL_CHART_KEYS, DYNAMICS_UNSUPPORTED_CHART_KEYS,
-    SENTIMENT_KEYS,
+    safe_non_negative_i64, value_to_string, AnalysisPlatform, AnalysisRecord, ChartDatum,
+    CustomAnalysisModule, DeepAnalysis, ErrorCode, OverviewStats, ALL_CHART_KEYS,
+    DOUYIN_UNSUPPORTED_CHART_KEYS, DYNAMICS_UNSUPPORTED_CHART_KEYS, SENTIMENT_KEYS,
 };
 
 pub const CUSTOM_MODULE_TITLE_LIMIT: usize = 24;
@@ -154,11 +154,29 @@ pub fn normalize_chart_keys(
     source: Option<&str>,
     custom_ids: &[String],
 ) -> Vec<String> {
+    normalize_chart_keys_for(requested, source, AnalysisPlatform::Bilibili, custom_ids)
+}
+
+/// Platform-aware chart/module key normalization.
+///
+/// Unsupported built-in chart keys for the platform (`DOUYIN_UNSUPPORTED_CHART_KEYS`)
+/// and source (`DYNAMICS_UNSUPPORTED_CHART_KEYS`) are filtered out before applying the
+/// empty-selection fallback so requesting only unsupported keys cannot restore them.
+pub fn normalize_chart_keys_for(
+    requested: Option<&[String]>,
+    source: Option<&str>,
+    platform: AnalysisPlatform,
+    custom_ids: &[String],
+) -> Vec<String> {
     let is_dynamics = source.unwrap_or("") == "dynamics";
+    let is_douyin = platform == AnalysisPlatform::Douyin;
     let builtin_keys: Vec<String> = ALL_CHART_KEYS
         .iter()
         .copied()
-        .filter(|key| !is_dynamics || !DYNAMICS_UNSUPPORTED_CHART_KEYS.contains(key))
+        .filter(|key| {
+            (!is_dynamics || !DYNAMICS_UNSUPPORTED_CHART_KEYS.contains(key))
+                && (!is_douyin || !DOUYIN_UNSUPPORTED_CHART_KEYS.contains(key))
+        })
         .map(String::from)
         .collect();
 
@@ -203,12 +221,35 @@ pub fn build_prompt(
     chart_keys: &[String],
     custom_modules: &[CustomAnalysisModule],
 ) -> String {
+    build_prompt_for(
+        records,
+        source,
+        strategy,
+        chart_keys,
+        custom_modules,
+        AnalysisPlatform::Bilibili,
+    )
+}
+
+/// Platform-aware batch prompt builder.
+pub fn build_prompt_for(
+    records: &[AnalysisRecord],
+    source: &str,
+    strategy: &str,
+    chart_keys: &[String],
+    custom_modules: &[CustomAnalysisModule],
+    platform: AnalysisPlatform,
+) -> String {
     let compact_records: Vec<Value> = records
         .iter()
         .map(|item| {
-            let level = match item.user_level {
-                Some(lv) => json!(lv),
-                None => json!(""),
+            let level = if platform.supports_user_level() {
+                match item.user_level {
+                    Some(lv) => json!(lv),
+                    None => json!(""),
+                }
+            } else {
+                json!("")
             };
             json!({
                 "id": item.id,
@@ -288,8 +329,18 @@ pub fn build_prompt(
     };
 
     let records_json = serde_json::to_string(&compact_records).unwrap_or_else(|_| "[]".to_string());
+    let (header, level_note) = match platform {
+        AnalysisPlatform::Bilibili => (
+            format!("请分析以下 B 站{source}数据，策略为{strategy}。"),
+            "",
+        ),
+        AnalysisPlatform::Douyin => (
+            format!("请分析以下抖音{source}数据，策略为{strategy}。"),
+            "本次数据不包含用户等级，不得根据昵称、措辞或其他信息推断用户等级。",
+        ),
+    };
     format!(
-        "请分析以下 B 站{source}数据，策略为{strategy}。返回 JSON 对象，字段必须包含：{}value 必须是整数。{sections}数据如下：{records_json}",
+        "{header}返回 JSON 对象，字段必须包含：{}value 必须是整数。{level_note}{sections}数据如下：{records_json}",
         fields.concat()
     )
 }
