@@ -6,7 +6,10 @@ pub mod models;
 pub mod target;
 pub mod transport;
 
-pub use crawler::DouyinCommentCrawler;
+pub use crawler::{
+    DouyinCommentCrawler, DEFAULT_DOUYIN_MAX_REPLY_PAGES, DEFAULT_DOUYIN_MAX_REPLY_WORKERS,
+    DEFAULT_DOUYIN_PAGE_DELAY_MS, DEFAULT_DOUYIN_PAGE_SIZE,
+};
 pub use mapping::{
     douyin_comment_to_core, douyin_video_to_target_info, normalize_douyin_ip_location,
 };

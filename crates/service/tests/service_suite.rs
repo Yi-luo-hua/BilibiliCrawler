@@ -1673,6 +1673,7 @@ async fn douyin_preflight_missing_backend_leaves_no_orphan_and_supports_full_lif
             create_time: 1_735_660_800,
             ip_location: None,
             has_non_text_attachment: false,
+            inline_replies: Vec::new(),
         }],
         replies: vec![DouyinComment {
             cid: "7409876543210987654".to_string(),
@@ -1687,6 +1688,7 @@ async fn douyin_preflight_missing_backend_leaves_no_orphan_and_supports_full_lif
             create_time: 1_735_660_900,
             ip_location: None,
             has_non_text_attachment: false,
+            inline_replies: Vec::new(),
         }],
     };
     let douyin_backend = Arc::new(

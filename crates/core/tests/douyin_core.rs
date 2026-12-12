@@ -14,11 +14,13 @@ use bilibili_crawler_core::douyin::{
     parse_douyin_comments_json, parse_douyin_replies_json, parse_douyin_video_detail_json,
     resolve_short_link_http, CommentPageRequest, DouyinComment, DouyinCommentCrawler,
     DouyinFetchError, DouyinFuture, DouyinPage, DouyinTransport, DouyinVideo, ReplyPageRequest,
+    DEFAULT_DOUYIN_MAX_REPLY_PAGES, DEFAULT_DOUYIN_PAGE_SIZE,
 };
 use bilibili_crawler_core::exporter::{CommentExportProfile, CsvExporter, UTF8_BOM};
 use bilibili_crawler_core::models::{Comment, ErrorCode, RunStatus, TargetInfo, TaskKind};
 use bilibili_crawler_core::platform::{parse_crawl_target, CommentEncoding, CrawlTarget, Platform};
 use bilibili_crawler_core::run_store::{new_run_id, RunStore};
+use regex::Regex;
 use serde_json::{json, Value};
 use std::collections::VecDeque;
 use std::fs;
@@ -26,7 +28,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-use tokio::sync::Notify;
+use tokio::sync::{Barrier, Notify};
 
 const ID_A: &str = "7401234567890123456";
 const ID_B: &str = "7401234567890123457";
@@ -698,6 +700,7 @@ fn mk_dy_comment(cid: &str, root_cid: &str, text: &str, reply_count: i64) -> Dou
         create_time: 1_717_200_000,
         ip_location: Some("四川".to_string()),
         has_non_text_attachment: false,
+        inline_replies: Vec::new(),
     }
 }
 
@@ -854,17 +857,20 @@ async fn test_crawler_partial_records_on_failure_and_cancellation() {
 
 #[tokio::test]
 async fn test_crawler_default_reply_page_cap_and_reply_warning() {
-    // 1. Default per-thread reply page cap is 20 even when has_more stays true with fresh cursors
-    let mut reply_pages = Vec::new();
-    for idx in 1..=25u64 {
-        let cid = format!("{}", 7_401_234_567_890_124_000_u64 + idx);
-        reply_pages.push(Ok(DouyinPage {
-            comments: vec![mk_dy_comment(&cid, ID_A, &format!("reply {idx}"), 0)],
-            next_cursor: Some((idx * 10).to_string()),
-            has_more: true,
-            skipped_non_text: 0,
-        }));
-    }
+    // 1. Default per-thread reply page cap is DEFAULT_DOUYIN_MAX_REPLY_PAGES (10) even when has_more stays true
+    let make_reply_pages = || {
+        (1..=25u64)
+            .map(|idx| {
+                let cid = format!("{}", 7_401_234_567_890_124_000_u64 + idx);
+                Ok(DouyinPage {
+                    comments: vec![mk_dy_comment(&cid, ID_A, &format!("reply {idx}"), 0)],
+                    next_cursor: Some((idx * 10).to_string()),
+                    has_more: true,
+                    skipped_non_text: 0,
+                })
+            })
+            .collect::<Vec<_>>()
+    };
     let cap_transport = MockDouyinTransport::new(
         DouyinVideo {
             aweme_id: VIDEO_ID_STR.to_string(),
@@ -877,12 +883,37 @@ async fn test_crawler_default_reply_page_cap_and_reply_warning() {
             has_more: false,
             skipped_non_text: 0,
         })],
-        reply_pages,
+        make_reply_pages(),
     );
     let crawler = DouyinCommentCrawler::new(cap_transport).with_page_delay(Duration::ZERO);
     let results = crawler.crawl_comments(VIDEO_ID_STR, true, 5).await.unwrap();
-    // 1 root + 20 capped reply pages = 21 comments
-    assert_eq!(results.len(), 21);
+    // 1 root + 10 default capped reply pages = 11 comments
+    assert_eq!(DEFAULT_DOUYIN_MAX_REPLY_PAGES, 10);
+    assert_eq!(results.len(), 1 + DEFAULT_DOUYIN_MAX_REPLY_PAGES);
+
+    // Explicitly overriding with_max_reply_pages(20) fetches 1 + 20 = 21 comments
+    let custom_cap_transport = MockDouyinTransport::new(
+        DouyinVideo {
+            aweme_id: VIDEO_ID_STR.to_string(),
+            canonical_url: format!("https://www.douyin.com/video/{VIDEO_ID_STR}"),
+            ..Default::default()
+        },
+        vec![Ok(DouyinPage {
+            comments: vec![mk_dy_comment(ID_A, ID_A, "root", 25)],
+            next_cursor: None,
+            has_more: false,
+            skipped_non_text: 0,
+        })],
+        make_reply_pages(),
+    );
+    let custom_crawler = DouyinCommentCrawler::new(custom_cap_transport)
+        .with_page_delay(Duration::ZERO)
+        .with_max_reply_pages(20);
+    let custom_results = custom_crawler
+        .crawl_comments(VIDEO_ID_STR, true, 5)
+        .await
+        .unwrap();
+    assert_eq!(custom_results.len(), 21);
 
     // 2. Reply failure records warning while keeping partial replies and succeeding overall
     let warn_transport = MockDouyinTransport::new(
@@ -915,6 +946,417 @@ async fn test_crawler_default_reply_page_cap_and_reply_warning() {
     assert_eq!(warn_results.len(), 2);
     assert_eq!(warn_crawler.reply_warnings().len(), 1);
     assert!(warn_crawler.reply_warnings()[0].contains(ID_A));
+}
+
+#[test]
+fn test_parse_inline_reply_comment_and_malformed_fallback() {
+    let reply_1 = "7401234567890123501";
+    let reply_2 = "7401234567890123502";
+    let root_null = "7401234567890123510";
+    let root_empty = "7401234567890123511";
+    let root_malformed = "7401234567890123512";
+
+    let raw = format!(
+        r#"{{
+            "status_code": 0,
+            "has_more": 0,
+            "comments": [
+                {{
+                    "cid": {ID_A},
+                    "aweme_id": {VIDEO_ID_STR},
+                    "reply_id": 0,
+                    "text": "完整内联主评",
+                    "digg_count": 5,
+                    "reply_comment_total": 2,
+                    "create_time": 1717200000,
+                    "user": {{ "uid": "10", "nickname": "楼主" }},
+                    "reply_comment": [
+                        {{
+                            "cid": {reply_1},
+                            "aweme_id": {VIDEO_ID_STR},
+                            "reply_id": {ID_A},
+                            "reply_to_reply_id": 0,
+                            "text": "内联回复一",
+                            "digg_count": 3,
+                            "create_time": 1717200010,
+                            "ip_label": "IP属地：北京",
+                            "user": {{ "uid": "11", "nickname": "路人一" }}
+                        }},
+                        {{
+                            "cid": {reply_2},
+                            "aweme_id": {VIDEO_ID_STR},
+                            "reply_id": {ID_A},
+                            "reply_to_reply_id": {reply_1},
+                            "text": "内联回复二",
+                            "digg_count": 1,
+                            "create_time": 1717200020,
+                            "user": {{ "uid": "12", "nickname": "路人二" }}
+                        }}
+                    ]
+                }},
+                {{
+                    "cid": {root_null},
+                    "text": "null inline",
+                    "user": {{ "nickname": "用户N" }},
+                    "reply_comment": null
+                }},
+                {{
+                    "cid": {root_empty},
+                    "text": "empty inline",
+                    "user": {{ "nickname": "用户E" }},
+                    "reply_comment": []
+                }},
+                {{
+                    "cid": {root_malformed},
+                    "text": "malformed stub",
+                    "reply_comment_total": 1,
+                    "user": {{ "nickname": "用户M" }},
+                    "reply_comment": [
+                        {{
+                            "cid": "7401234567890123599",
+                            "text": "缺少昵称的残缺预览",
+                            "user": {{ "uid": "99" }}
+                        }}
+                    ]
+                }}
+            ]
+        }}"#
+    );
+
+    let page = parse_douyin_comments_json(&raw, VIDEO_ID_STR).unwrap();
+    assert_eq!(page.comments.len(), 4);
+
+    assert_eq!(page.comments[0].inline_replies.len(), 2);
+    assert_eq!(page.comments[0].inline_replies[0].cid, reply_1);
+    assert_eq!(page.comments[0].inline_replies[0].root_cid, ID_A);
+    assert_eq!(page.comments[0].inline_replies[1].cid, reply_2);
+    assert_eq!(
+        page.comments[0].inline_replies[1].parent_cid.as_deref(),
+        Some(reply_1)
+    );
+
+    assert!(page.comments[1].inline_replies.is_empty());
+    assert!(page.comments[2].inline_replies.is_empty());
+    assert!(
+        page.comments[3].inline_replies.is_empty(),
+        "malformed reply_comment preview must be discarded without failing main page"
+    );
+}
+
+#[tokio::test]
+async fn test_crawler_reuses_complete_inline_replies_and_skips_api() {
+    struct CountingTransport {
+        video: DouyinVideo,
+        comment_pages: Mutex<VecDeque<DouyinPage>>,
+        reply_pages: Mutex<VecDeque<DouyinPage>>,
+        reply_calls: Arc<AtomicUsize>,
+    }
+
+    impl DouyinTransport for CountingTransport {
+        fn resolve_video<'a>(
+            &'a self,
+            _target: &'a CrawlTarget,
+            _cancel: &'a CancelToken,
+        ) -> DouyinFuture<'a, DouyinVideo> {
+            let v = self.video.clone();
+            Box::pin(async move { Ok(v) })
+        }
+
+        fn fetch_comments<'a>(
+            &'a self,
+            _req: &'a CommentPageRequest,
+            _cancel: &'a CancelToken,
+        ) -> DouyinFuture<'a, DouyinPage> {
+            let page = self.comment_pages.lock().unwrap().pop_front().unwrap();
+            Box::pin(async move { Ok(page) })
+        }
+
+        fn fetch_replies<'a>(
+            &'a self,
+            _req: &'a ReplyPageRequest,
+            _cancel: &'a CancelToken,
+        ) -> DouyinFuture<'a, DouyinPage> {
+            self.reply_calls.fetch_add(1, Ordering::SeqCst);
+            let page = self
+                .reply_pages
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_default();
+            Box::pin(async move { Ok(page) })
+        }
+    }
+
+    // Case A: complete text inline reply + complete pure-sticker inline reply -> 0 fetch_replies calls
+    let reply_calls_a = Arc::new(AtomicUsize::new(0));
+    let logs_a: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs_a_cb = Arc::clone(&logs_a);
+
+    let root2_cid = "7401234567890123600";
+    let inline_text_cid = "7401234567890123601";
+    let inline_sticker_cid = "7401234567890123602";
+
+    let mut root1 = mk_dy_comment(ID_A, ID_A, "文本内联主评", 1);
+    root1.inline_replies = vec![mk_dy_comment(inline_text_cid, ID_A, "内联回复", 0)];
+
+    let mut root2 = mk_dy_comment(root2_cid, root2_cid, "表情包内联主评", 1);
+    root2.inline_replies = vec![DouyinComment {
+        cid: inline_sticker_cid.to_string(),
+        aweme_id: VIDEO_ID_STR.to_string(),
+        root_cid: root2_cid.to_string(),
+        parent_cid: None,
+        user_id: Some("u2".to_string()),
+        nickname: "贴纸用户".to_string(),
+        text: String::new(),
+        like_count: 0,
+        reply_count: 0,
+        create_time: 1_717_200_100,
+        ip_location: None,
+        has_non_text_attachment: true,
+        inline_replies: Vec::new(),
+    }];
+
+    let transport_a = CountingTransport {
+        video: DouyinVideo {
+            aweme_id: VIDEO_ID_STR.to_string(),
+            canonical_url: format!("https://www.douyin.com/video/{VIDEO_ID_STR}"),
+            ..Default::default()
+        },
+        comment_pages: Mutex::new(VecDeque::from([DouyinPage {
+            comments: vec![root1, root2],
+            next_cursor: None,
+            has_more: false,
+            skipped_non_text: 0,
+        }])),
+        reply_pages: Mutex::new(VecDeque::new()),
+        reply_calls: Arc::clone(&reply_calls_a),
+    };
+
+    let crawler_a = DouyinCommentCrawler::new(transport_a)
+        .with_page_delay(Duration::ZERO)
+        .with_progress_callback(move |msg| {
+            logs_a_cb.lock().unwrap().push(msg.to_string());
+        });
+    let res_a = crawler_a.crawl_comments(VIDEO_ID_STR, true, 5).await.unwrap();
+
+    assert_eq!(reply_calls_a.load(Ordering::SeqCst), 0);
+    assert_eq!(res_a.len(), 3);
+    assert_eq!(res_a[0].comment_id, ID_A_I64);
+    assert_eq!(res_a[1].comment_id, 7_401_234_567_890_123_601);
+    assert_eq!(res_a[2].comment_id, 7_401_234_567_890_123_600);
+    assert_eq!(crawler_a.skipped_non_text(), 1);
+    assert!(logs_a
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line.contains("内联回复")));
+
+    // Case B: incomplete inline preview (reply_count=2, inline=1) -> fetches API once, deduplicates
+    let reply_calls_b = Arc::new(AtomicUsize::new(0));
+    let mut partial_root = mk_dy_comment(ID_A, ID_A, "部分预览主评", 2);
+    partial_root.inline_replies = vec![mk_dy_comment(ID_B, ID_A, "预览回复", 0)];
+    let reply_fresh_cid = "7401234567890123701";
+
+    let transport_b = CountingTransport {
+        video: DouyinVideo {
+            aweme_id: VIDEO_ID_STR.to_string(),
+            canonical_url: format!("https://www.douyin.com/video/{VIDEO_ID_STR}"),
+            ..Default::default()
+        },
+        comment_pages: Mutex::new(VecDeque::from([DouyinPage {
+            comments: vec![partial_root],
+            next_cursor: None,
+            has_more: false,
+            skipped_non_text: 0,
+        }])),
+        reply_pages: Mutex::new(VecDeque::from([DouyinPage {
+            comments: vec![
+                mk_dy_comment(ID_B, ID_A, "预览回复", 0),
+                mk_dy_comment(reply_fresh_cid, ID_A, "完整第二条回复", 0),
+            ],
+            next_cursor: None,
+            has_more: false,
+            skipped_non_text: 0,
+        }])),
+        reply_calls: Arc::clone(&reply_calls_b),
+    };
+
+    let crawler_b = DouyinCommentCrawler::new(transport_b).with_page_delay(Duration::ZERO);
+    let res_b = crawler_b.crawl_comments(VIDEO_ID_STR, true, 5).await.unwrap();
+    assert_eq!(reply_calls_b.load(Ordering::SeqCst), 1);
+    assert_eq!(res_b.len(), 3);
+    assert_eq!(res_b[0].comment_id, ID_A_I64);
+    assert_eq!(res_b[1].comment_id, ID_B_I64);
+    assert_eq!(res_b[2].comment_id, 7_401_234_567_890_123_701);
+}
+
+#[tokio::test]
+async fn test_crawler_concurrent_reply_workers_default_page_size_and_live_logs() {
+    struct ConcurrentBarrierTransport {
+        barrier: Arc<Barrier>,
+        seen_comment_counts: Arc<Mutex<Vec<usize>>>,
+        seen_reply_counts: Arc<Mutex<Vec<usize>>>,
+    }
+
+    impl DouyinTransport for ConcurrentBarrierTransport {
+        fn resolve_video<'a>(
+            &'a self,
+            _target: &'a CrawlTarget,
+            _cancel: &'a CancelToken,
+        ) -> DouyinFuture<'a, DouyinVideo> {
+            Box::pin(async move {
+                Ok(DouyinVideo {
+                    aweme_id: VIDEO_ID_STR.to_string(),
+                    canonical_url: format!("https://www.douyin.com/video/{VIDEO_ID_STR}"),
+                    ..Default::default()
+                })
+            })
+        }
+
+        fn fetch_comments<'a>(
+            &'a self,
+            req: &'a CommentPageRequest,
+            _cancel: &'a CancelToken,
+        ) -> DouyinFuture<'a, DouyinPage> {
+            self.seen_comment_counts.lock().unwrap().push(req.count);
+            Box::pin(async move {
+                Ok(DouyinPage {
+                    comments: vec![
+                        mk_dy_comment(ID_A, ID_A, "root1", 1),
+                        mk_dy_comment(ID_B, ID_B, "root2", 1),
+                    ],
+                    next_cursor: None,
+                    has_more: false,
+                    skipped_non_text: 0,
+                })
+            })
+        }
+
+        fn fetch_replies<'a>(
+            &'a self,
+            req: &'a ReplyPageRequest,
+            _cancel: &'a CancelToken,
+        ) -> DouyinFuture<'a, DouyinPage> {
+            self.seen_reply_counts.lock().unwrap().push(req.count);
+            let barrier = Arc::clone(&self.barrier);
+            let root_cid = req.comment_id.clone();
+            Box::pin(async move {
+                // Requires 2 concurrent workers to both reach the barrier without deadlocking.
+                barrier.wait().await;
+                let reply_cid = if root_cid == ID_A {
+                    "7401234567890123801"
+                } else {
+                    "7401234567890123802"
+                };
+                Ok(DouyinPage {
+                    comments: vec![mk_dy_comment(reply_cid, &root_cid, "concurrent reply", 0)],
+                    next_cursor: None,
+                    has_more: false,
+                    skipped_non_text: 0,
+                })
+            })
+        }
+    }
+
+    let seen_comment_counts = Arc::new(Mutex::new(Vec::new()));
+    let seen_reply_counts = Arc::new(Mutex::new(Vec::new()));
+    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs_cb = Arc::clone(&logs);
+
+    let transport = ConcurrentBarrierTransport {
+        barrier: Arc::new(Barrier::new(2)),
+        seen_comment_counts: Arc::clone(&seen_comment_counts),
+        seen_reply_counts: Arc::clone(&seen_reply_counts),
+    };
+
+    // Intentionally use untouched defaults (page_size=50, max_reply_workers=2, page_delay=400ms).
+    let crawler = DouyinCommentCrawler::new(transport).with_progress_callback(move |msg| {
+        logs_cb.lock().unwrap().push(msg.to_string());
+    });
+
+    let results = tokio::time::timeout(
+        Duration::from_secs(3),
+        crawler.crawl_comments(VIDEO_ID_STR, true, 5),
+    )
+    .await
+    .expect("2 concurrent reply workers must cross barrier well within 3s")
+    .unwrap();
+
+    assert_eq!(DEFAULT_DOUYIN_PAGE_SIZE, 50);
+    assert_eq!(
+        seen_comment_counts.lock().unwrap().as_slice(),
+        &[DEFAULT_DOUYIN_PAGE_SIZE]
+    );
+    assert_eq!(
+        seen_reply_counts.lock().unwrap().as_slice(),
+        &[DEFAULT_DOUYIN_PAGE_SIZE, DEFAULT_DOUYIN_PAGE_SIZE]
+    );
+
+    // Deterministic order: [root1, root2, reply_of_root1, reply_of_root2]
+    assert_eq!(results.len(), 4);
+    assert_eq!(results[0].comment_id, ID_A_I64);
+    assert_eq!(results[1].comment_id, ID_B_I64);
+    assert_eq!(results[2].comment_id, 7_401_234_567_890_123_801);
+    assert_eq!(results[3].comment_id, 7_401_234_567_890_123_802);
+
+    let captured_logs = logs.lock().unwrap();
+    assert!(captured_logs.iter().any(|l| l.contains("第 1 页获取到")));
+    let reply_progress_lines: Vec<&String> = captured_logs
+        .iter()
+        .filter(|l| l.contains("回复拉取进度"))
+        .collect();
+    assert!(!reply_progress_lines.is_empty());
+    let re_page = Regex::new(r"第\s*\d+\s*页").unwrap();
+    for line in reply_progress_lines {
+        assert!(
+            !re_page.is_match(line),
+            "sub-reply progress line must never match RE_PAGE_NUM: {line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_crawler_adaptive_rate_limit_backoff_and_retry() {
+    let transport = MockDouyinTransport::new(
+        DouyinVideo {
+            aweme_id: VIDEO_ID_STR.to_string(),
+            canonical_url: format!("https://www.douyin.com/video/{VIDEO_ID_STR}"),
+            ..Default::default()
+        },
+        vec![
+            Err(DouyinFetchError::RateLimited(Some(0))),
+            Ok(DouyinPage {
+                comments: vec![mk_dy_comment(ID_A, ID_A, "retried ok", 0)],
+                next_cursor: None,
+                has_more: false,
+                skipped_non_text: 0,
+            }),
+        ],
+        vec![],
+    );
+
+    let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let logs_cb = Arc::clone(&logs);
+
+    let crawler = DouyinCommentCrawler::new(transport)
+        .with_page_delay(Duration::from_millis(10))
+        .with_rate_limit_retries(2)
+        .with_progress_callback(move |msg| {
+            logs_cb.lock().unwrap().push(msg.to_string());
+        });
+
+    let results = crawler.crawl_comments(VIDEO_ID_STR, false, 5).await.unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].comment_id, ID_A_I64);
+    assert_eq!(results[0].content, "retried ok");
+
+    let captured = logs.lock().unwrap();
+    assert!(
+        captured
+            .iter()
+            .any(|l| l.contains("触发抖音频率限制") && l.contains("重试 (1/2)")),
+        "expected backoff retry log, got: {captured:?}"
+    );
 }
 
 // ============================================================

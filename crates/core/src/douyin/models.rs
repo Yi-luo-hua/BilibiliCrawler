@@ -29,6 +29,8 @@ pub struct DouyinComment {
     pub create_time: i64,
     pub ip_location: Option<String>,
     pub has_non_text_attachment: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inline_replies: Vec<DouyinComment>,
 }
 
 impl DouyinComment {

@@ -273,6 +273,42 @@ fn has_non_text_attachment(obj: &Map<String, Value>) -> bool {
     has_sticker || has_images
 }
 
+fn parse_inline_replies(
+    obj: &Map<String, Value>,
+    aweme_id: &str,
+    root_cid: &str,
+) -> Vec<DouyinComment> {
+    let Some(Value::Array(arr)) = obj.get("reply_comment") else {
+        return Vec::new();
+    };
+    if arr.is_empty() {
+        return Vec::new();
+    }
+
+    let mut parsed = Vec::with_capacity(arr.len());
+    for sub_item in arr {
+        let Some(sub_obj) = sub_item.as_object() else {
+            return Vec::new();
+        };
+        let has_nickname = sub_obj
+            .get("user")
+            .and_then(Value::as_object)
+            .and_then(|u| u.get("nickname"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let has_body = sub_obj.get("text").and_then(Value::as_str).is_some()
+            || has_non_text_attachment(sub_obj);
+        if !has_nickname || !has_body {
+            return Vec::new();
+        }
+        let Ok(comment) = parse_single_douyin_comment(sub_item, aweme_id, Some(root_cid)) else {
+            return Vec::new();
+        };
+        parsed.push(comment);
+    }
+    parsed
+}
+
 fn parse_single_douyin_comment(
     item: &Value,
     default_aweme_id: &str,
@@ -339,6 +375,11 @@ fn parse_single_douyin_comment(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let non_text = has_non_text_attachment(obj);
+    let inline_replies = if default_root_cid.is_none() {
+        parse_inline_replies(obj, &aweme_id, &cid)
+    } else {
+        Vec::new()
+    };
 
     Ok(DouyinComment {
         cid,
@@ -353,6 +394,7 @@ fn parse_single_douyin_comment(
         create_time,
         ip_location,
         has_non_text_attachment: non_text,
+        inline_replies,
     })
 }
 

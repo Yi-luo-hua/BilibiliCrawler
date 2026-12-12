@@ -18,6 +18,7 @@ pub struct DouyinCommentCrawlerBackend<T: DouyinTransport + Clone + Send + Sync 
     page_delay: Option<Duration>,
     max_reply_pages: Option<usize>,
     page_size: Option<usize>,
+    max_reply_workers: Option<usize>,
 }
 
 impl<T: DouyinTransport + Clone + Send + Sync + 'static> DouyinCommentCrawlerBackend<T> {
@@ -28,6 +29,7 @@ impl<T: DouyinTransport + Clone + Send + Sync + 'static> DouyinCommentCrawlerBac
             page_delay: None,
             max_reply_pages: None,
             page_size: None,
+            max_reply_workers: None,
         }
     }
 
@@ -46,6 +48,12 @@ impl<T: DouyinTransport + Clone + Send + Sync + 'static> DouyinCommentCrawlerBac
     /// Override per-page requested item count.
     pub fn with_page_size(mut self, count: usize) -> Self {
         self.page_size = Some(count.max(1));
+        self
+    }
+
+    /// Override maximum concurrent sub-reply workers.
+    pub fn with_max_reply_workers(mut self, workers: usize) -> Self {
+        self.max_reply_workers = Some(workers.max(1));
         self
     }
 }
@@ -74,6 +82,9 @@ impl<T: DouyinTransport + Clone + Send + Sync + 'static> CommentCrawlerBackend
             }
             if let Some(page_size) = self.page_size {
                 crawler = crawler.with_page_size(page_size);
+            }
+            if let Some(workers) = self.max_reply_workers {
+                crawler = crawler.with_max_reply_workers(workers);
             }
 
             let res = crawler.crawl_comments(url, include_replies, max_pages).await;
