@@ -20,13 +20,20 @@ import {
   DEFAULT_ANALYSIS_CHART_KEYS,
   DEFAULT_WORD_CLOUD_THEME,
   buildAnalysisChartAssets,
+  canCombineAnalysisSources,
   getAutoAnalysisSource,
   hasAnalysisChart,
   normalizeAnalysisChartKeys,
   normalizeCustomModules,
+  resolveAnalysisPlatform,
   resolveWordCloudTheme,
 } from "./lib/analysisCharts";
 import { parseDynamicTarget } from "./lib/dynamicTarget";
+import {
+  getAnalysisReportFilename,
+  getCommentCsvFilename,
+  resolveEffectivePlatform,
+} from "./lib/platform";
 import { normalizeQrImageSrc } from "./lib/qr";
 import {
   chooseCsvPath,
@@ -46,7 +53,10 @@ import { initialTaskState, taskReducer } from "./state/taskState";
 import type {
   AnalysisResult,
   AnalysisSource,
+  DouyinSessionStatus,
   Mode,
+  Platform,
+  PlatformSelection,
   SidecarBroadcastEvent,
   Stats,
   TaskMode,
@@ -67,6 +77,7 @@ const timePresetSeconds: Record<string, number> = {
 
 export interface FormsState {
   commentTarget: string;
+  commentPlatform: PlatformSelection;
   includeReplies: boolean;
   commentPages: string;
   sortMode: "time" | "hot";
@@ -78,6 +89,7 @@ export interface FormsState {
 
 const initialForms: FormsState = {
   commentTarget: "",
+  commentPlatform: "auto",
   includeReplies: true,
   commentPages: "100",
   sortMode: "time",
@@ -109,6 +121,12 @@ export function App() {
   });
   const [logs, setLogs] = useState<string[]>(["桌面壳已就绪，等待任务。"]);
   const [loggedIn, setLoggedIn] = useState(false);
+  const [douyinLoggedIn, setDouyinLoggedIn] = useState(false);
+  const [douyinSessionStatus, setDouyinSessionStatus] =
+    useState<DouyinSessionStatus>("closed");
+  const [douyinSessionMessage, setDouyinSessionMessage] = useState("");
+  const [commentsPlatform, setCommentsPlatform] =
+    useState<Platform>("bilibili");
   const [taskState, dispatchTask] = useReducer(taskReducer, initialTaskState);
   const [statsByMode, setStatsByMode] = useState<Record<string, Stats>>({
     comments: { total: 0, main_comments: 0, replies: 0, total_likes: 0 },
@@ -133,6 +151,7 @@ export function App() {
   const lastConfigSave = useRef(JSON.stringify(config));
   const lastApiKeySave = useRef(llmApiKey);
   const rerenderRequestIdRef = useRef(0);
+  const prevDouyinStatusRef = useRef<DouyinSessionStatus>("closed");
   const pendingAnalysisThemeRef = useRef<ThemeMode | null>(null);
   const renderedWordCloudRef = useRef<{
     generatedAt: string;
@@ -198,6 +217,17 @@ export function App() {
         if (!response) return;
         if (typeof response.logged_in === "boolean")
           setLoggedIn(response.logged_in);
+        if (typeof response.douyin_logged_in === "boolean")
+          setDouyinLoggedIn(response.douyin_logged_in);
+        const initialDouyinStatus =
+          response.douyin_session_status ?? response.status;
+        if (initialDouyinStatus) {
+          applyDouyinSessionState(
+            initialDouyinStatus,
+            response.douyin_logged_in,
+            response.message,
+          );
+        }
         if (response.task_running) dispatchTask({ type: "session.running" });
       })
       .catch((error) => pushLog(`连接后端引擎失败：${String(error)}`));
@@ -321,10 +351,42 @@ export function App() {
     hasComments,
     hasDynamics,
     latestAnalysisSource,
+    commentsPlatform,
   );
 
   function pushLog(message: string) {
     setLogs((items) => [...items.slice(-300), message]);
+  }
+
+  function applyDouyinSessionState(
+    status: DouyinSessionStatus,
+    isLoggedIn?: boolean,
+    message?: string,
+  ) {
+    const previousStatus = prevDouyinStatusRef.current;
+    prevDouyinStatusRef.current = status;
+    setDouyinSessionStatus(status);
+    if (typeof isLoggedIn === "boolean") {
+      setDouyinLoggedIn(isLoggedIn);
+    }
+    if (status === "awaiting_verification") {
+      const warningText =
+        message || "抖音需要安全验证，请在打开的抖音窗口中完成验证后继续。";
+      setDouyinSessionMessage(warningText);
+      if (previousStatus !== "awaiting_verification") {
+        toast.warning(warningText);
+        pushLog(`抖音会话：${warningText}`);
+      }
+      return;
+    }
+    setDouyinSessionMessage(message || "");
+    if (status === "ready" && previousStatus !== "ready" && isLoggedIn) {
+      toast.success(message || "抖音登录态已就绪");
+    } else if (status === "error" && previousStatus !== "error") {
+      const errText = message || "抖音会话窗口出现错误";
+      toast.error(errText);
+      pushLog(`抖音会话错误：${errText}`);
+    }
   }
 
   function handleSidecarEvent(event: SidecarBroadcastEvent) {
@@ -364,7 +426,10 @@ export function App() {
       case "partial":
       case "stats":
         if (event.event === "partial") {
-          if (event.mode === "comments") setHasComments(Boolean(event.count));
+          if (event.mode === "comments") {
+            setHasComments(Boolean(event.count));
+            if (event.platform) setCommentsPlatform(event.platform);
+          }
           if (event.mode === "dynamics") setHasDynamics(Boolean(event.count));
           if (event.count && (event.mode === "comments" || event.mode === "dynamics")) {
             setLatestAnalysisSource(event.mode);
@@ -385,6 +450,7 @@ export function App() {
         });
         if (event.mode === "comments") {
           setHasComments(Boolean(event.count));
+          if (event.platform) setCommentsPlatform(event.platform);
           if (event.count) setLatestAnalysisSource("comments");
         }
         if (event.mode === "dynamics") {
@@ -448,6 +514,13 @@ export function App() {
         setQrUrl("");
         toast.success("扫码登录成功");
         break;
+      case "douyin.session":
+        applyDouyinSessionState(
+          event.status,
+          event.logged_in,
+          event.message,
+        );
+        break;
     }
   }
 
@@ -479,6 +552,7 @@ export function App() {
           hasComments,
           hasDynamics,
           latestAnalysisSource,
+          commentsPlatform,
         );
         if (!analysisSource) {
           toast.warning("请先完成评论或动态爬取");
@@ -499,27 +573,30 @@ export function App() {
         renderedWordCloudRef.current = null;
         rerenderRequestIdRef.current += 1;
         setAnalysisResult(null);
+        const analysisPlatform = resolveAnalysisPlatform(
+          analysisSource,
+          commentsPlatform,
+        );
         const customModules = normalizeCustomModules(config.analysis_custom_modules);
+        const normalizedChartKeys = normalizeAnalysisChartKeys(
+          config.analysis_chart_keys,
+          analysisSource,
+          customModules.map((item): string => item.id),
+          analysisPlatform,
+        );
         await sendSidecarWithTimeout("analysis.start", {
           source: analysisSource,
+          platform: analysisPlatform,
           strategy: config.analysis_strategy,
           sample_size: config.analysis_sample_size,
           batch_size: config.analysis_batch_size,
           word_cloud_theme: config.word_cloud_theme,
           ui_theme: config.theme,
-          chart_keys: normalizeAnalysisChartKeys(
-            config.analysis_chart_keys,
-            analysisSource,
-            customModules.map((item): string => item.id),
-          ),
+          chart_keys: normalizedChartKeys,
           // Only the selected definitions travel with the request; the id list
           // above decides which of them actually run.
           custom_modules: customModules.filter((item) =>
-            normalizeAnalysisChartKeys(
-              config.analysis_chart_keys,
-              analysisSource,
-              customModules.map((entry): string => entry.id),
-            ).includes(item.id),
+            normalizedChartKeys.includes(item.id),
           ),
           llm_config: {
             base_url: config.llm_base_url,
@@ -528,18 +605,30 @@ export function App() {
           },
         });
       } else if (mode === "comments") {
-        if (!forms.commentTarget.trim()) {
-          toast.warning("请输入视频、动态、专栏链接或 ID");
+        const trimmedTarget = forms.commentTarget.trim();
+        if (!trimmedTarget) {
+          toast.warning("请输入 B 站视频/动态/专栏或抖音视频链接");
           resetStartState();
           return;
         }
+        const effectivePlatform = resolveEffectivePlatform(
+          forms.commentPlatform,
+          trimmedTarget,
+        );
         const maxPages = parsePageCount(forms.commentPages, 100, 1, 1000);
         setHasComments(false);
+        setCommentsPlatform(effectivePlatform);
         await sendSidecarWithTimeout("comments.start", {
-          input: forms.commentTarget.trim(),
+          input: trimmedTarget,
+          platform: effectivePlatform,
           include_replies: forms.includeReplies,
           max_pages: maxPages,
-          sort_mode: forms.sortMode === "time" ? 3 : 2,
+          sort_mode:
+            effectivePlatform === "douyin"
+              ? 0
+              : forms.sortMode === "time"
+                ? 3
+                : 2,
         });
       } else {
         const uid = parseDynamicTarget(forms.dynamicTarget);
@@ -593,10 +682,16 @@ export function App() {
   async function exportCsv() {
     if (mode === "settings") return;
     if (mode === "analysis") {
-      const path = await chooseSavePath("bilibili_analysis_report.md", [
-        { name: "Markdown", extensions: ["md"] },
-        { name: "JSON", extensions: ["json"] },
-      ]);
+      const reportPlatform =
+        analysisResult?.meta.platform ??
+        resolveAnalysisPlatform(autoAnalysisSource, commentsPlatform);
+      const path = await chooseSavePath(
+        getAnalysisReportFilename(reportPlatform),
+        [
+          { name: "Markdown", extensions: ["md"] },
+          { name: "JSON", extensions: ["json"] },
+        ],
+      );
       if (!path) return;
       const format = path.toLowerCase().endsWith(".json") ? "json" : "markdown";
       const params =
@@ -612,7 +707,9 @@ export function App() {
       return;
     }
     const path = await chooseCsvPath(
-      mode === "comments" ? "bilibili_comments.csv" : "bilibili_dynamics.csv",
+      mode === "comments"
+        ? getCommentCsvFilename(commentsPlatform)
+        : "bilibili_dynamics.csv",
     );
     if (!path) return;
     await sendSidecar("export.csv", { kind: mode, path });
@@ -630,6 +727,42 @@ export function App() {
     setShowQr(false);
     setQrUrl("");
     sendSidecar("qr.login.cancel").catch(() => undefined);
+  }
+
+  async function openDouyinSession() {
+    if (!isTauri()) {
+      const message = "浏览器预览无法打开抖音窗口，请使用 Tauri 桌面窗口。";
+      toast.error(message);
+      pushLog(message);
+      return;
+    }
+    try {
+      setDouyinSessionStatus((current) =>
+        current === "closed" ? "opening" : current,
+      );
+      const response = await sendSidecarWithTimeout(
+        "douyin.session.open",
+        {},
+        15_000,
+      );
+      const nextStatus = response.douyin_session_status ?? response.status;
+      const nextLoggedIn =
+        typeof response.douyin_logged_in === "boolean"
+          ? response.douyin_logged_in
+          : response.logged_in;
+      if (nextStatus) {
+        applyDouyinSessionState(nextStatus, nextLoggedIn, response.message);
+      } else if (typeof nextLoggedIn === "boolean") {
+        setDouyinLoggedIn(nextLoggedIn);
+      }
+    } catch (error) {
+      const message = `打开抖音窗口失败：${error instanceof Error ? error.message : String(error)}`;
+      prevDouyinStatusRef.current = "error";
+      setDouyinSessionStatus("error");
+      setDouyinSessionMessage(message);
+      toast.error(message);
+      pushLog(message);
+    }
   }
 
   const statCards = useMemo(() => {
@@ -698,7 +831,10 @@ export function App() {
             onModeChange={setMode}
             running={running}
             loggedIn={loggedIn}
+            douyinLoggedIn={douyinLoggedIn}
+            douyinSessionStatus={douyinSessionStatus}
             onQrLogin={openQrLogin}
+            onDouyinLogin={openDouyinSession}
           />
           {mode === "analysis" ? (
             <AnalysisWorkspace
@@ -708,7 +844,21 @@ export function App() {
               setLlmApiKey={setLlmApiKey}
               hasComments={hasComments}
               hasDynamics={hasDynamics}
+              commentsPlatform={commentsPlatform}
               analysisSource={autoAnalysisSource}
+              onSelectAnalysisSource={(next) => {
+                if (
+                  next === "all" &&
+                  !canCombineAnalysisSources(
+                    hasComments,
+                    hasDynamics,
+                    commentsPlatform,
+                  )
+                ) {
+                  return;
+                }
+                setLatestAnalysisSource(next);
+              }}
               analysisResult={analysisResult}
               onOpenResult={() => setShowAnalysisResult(true)}
               analysisStats={statsByMode.analysis}
@@ -721,6 +871,9 @@ export function App() {
               config={config}
               setConfig={setConfig}
               setBackgroundDataUrl={setBackgroundDataUrl}
+              douyinSessionStatus={douyinSessionStatus}
+              douyinSessionMessage={douyinSessionMessage}
+              onOpenDouyinSession={openDouyinSession}
               onLog={pushLog}
             />
           )}
@@ -728,6 +881,8 @@ export function App() {
             summary={taskState.summary}
             running={running}
             loggedIn={loggedIn}
+            douyinLoggedIn={douyinLoggedIn}
+            douyinSessionStatus={douyinSessionStatus}
             logs={logs}
             statCards={statCards}
             progressPercent={taskState.progressPercent}

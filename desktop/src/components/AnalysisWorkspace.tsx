@@ -21,6 +21,7 @@ import {
 import {
   analysisChartOptions,
   analysisSourceLabel,
+  canCombineAnalysisSources,
   CUSTOM_MODULE_ACTIVE_LIMIT,
   CUSTOM_MODULE_PROMPT_LIMIT,
   CUSTOM_MODULE_SAVED_LIMIT,
@@ -35,6 +36,7 @@ import {
   isCustomModuleKey,
   newCustomModuleId,
   normalizeAnalysisChartKeys,
+  resolveAnalysisPlatform,
   truncateByCodePoint,
   resultCustomModules,
   resultModuleKeys,
@@ -48,6 +50,7 @@ import {
   WORD_CLOUD_FONT_FAMILY,
   type PlacedWord
 } from "../lib/analysisCharts";
+import { platformLabel } from "../lib/platform";
 import type {
   AnalysisChartKey,
   AnalysisModuleKey,
@@ -56,6 +59,7 @@ import type {
   AnalysisStrategy,
   ChartDatum,
   CustomAnalysisModule,
+  Platform,
   UIConfig,
 } from "../types";
 
@@ -66,7 +70,9 @@ interface Props {
   setLlmApiKey: Dispatch<SetStateAction<string>>;
   hasComments: boolean;
   hasDynamics: boolean;
+  commentsPlatform: Platform;
   analysisSource: AnalysisSource | null;
+  onSelectAnalysisSource: (source: AnalysisSource) => void;
   analysisResult: AnalysisResult | null;
   onOpenResult: () => void;
   analysisStats?: {
@@ -84,11 +90,26 @@ const strategyOptions: Array<{ value: AnalysisStrategy; label: string }> = [
 const colors = ["#1e73d6", "#fb7299", "#29bf73", "#f5a524", "#7c6ff6", "#16a3a8", "#ef4b5d", "#8b5cf6"];
 const axisTick = { fontSize: 11, fill: "var(--muted)" };
 
-export function AnalysisWorkspace({ config, setConfig, llmApiKey, setLlmApiKey, hasComments, hasDynamics, analysisSource, analysisResult, onOpenResult, analysisStats }: Props) {
+export function AnalysisWorkspace({
+  config,
+  setConfig,
+  llmApiKey,
+  setLlmApiKey,
+  hasComments,
+  hasDynamics,
+  commentsPlatform,
+  analysisSource,
+  onSelectAnalysisSource,
+  analysisResult,
+  onOpenResult,
+  analysisStats,
+}: Props) {
   const customModules = config.analysis_custom_modules ?? [];
   const customIds = customModules.map((item): string => item.id);
-  const selectedKeys = normalizeAnalysisChartKeys(config.analysis_chart_keys, analysisSource, customIds);
-  const availableChartOptions = getAnalysisChartOptionsForSource(analysisSource);
+  const analysisPlatform = resolveAnalysisPlatform(analysisSource, commentsPlatform);
+  const canCombine = canCombineAnalysisSources(hasComments, hasDynamics, commentsPlatform);
+  const selectedKeys = normalizeAnalysisChartKeys(config.analysis_chart_keys, analysisSource, customIds, analysisPlatform);
+  const availableChartOptions = getAnalysisChartOptionsForSource(analysisSource, analysisPlatform);
   const activeCustomCount = selectedKeys.filter(isCustomModuleKey).length;
   const [moduleDraft, setModuleDraft] = useState<CustomAnalysisModule | null>(null);
   const patch = (data: Partial<UIConfig>) => setConfig((prev) => ({ ...prev, ...data }));
@@ -135,7 +156,7 @@ export function AnalysisWorkspace({ config, setConfig, llmApiKey, setLlmApiKey, 
   };
 
   const toggleChart = (key: AnalysisModuleKey) => {
-    const selected = normalizeAnalysisChartKeys(config.analysis_chart_keys, analysisSource, customIds);
+    const selected = normalizeAnalysisChartKeys(config.analysis_chart_keys, analysisSource, customIds, analysisPlatform);
     if (selected.includes(key)) {
       if (selected.length === 1) return;
       patch({ analysis_chart_keys: selected.filter((item) => item !== key) });
@@ -217,7 +238,34 @@ export function AnalysisWorkspace({ config, setConfig, llmApiKey, setLlmApiKey, 
         </label>
         <label className="field">
           <span>数据源</span>
-          <input value={analysisSourceLabel(analysisSource)} readOnly aria-readonly="true" />
+          {hasComments || hasDynamics ? (
+            <select
+              value={analysisSource ?? ""}
+              onChange={(event) => {
+                const next = event.target.value as AnalysisSource;
+                if (next === "all" && !canCombine) return;
+                onSelectAnalysisSource(next);
+              }}
+            >
+              {hasComments ? (
+                <option value="comments">
+                  评论数据（{platformLabel(commentsPlatform)}）
+                </option>
+              ) : null}
+              {hasDynamics ? (
+                <option value="dynamics">动态数据（B 站）</option>
+              ) : null}
+              {hasComments && hasDynamics ? (
+                <option value="all" disabled={!canCombine}>
+                  {canCombine
+                    ? "评论 + 动态（B 站）"
+                    : "评论 + 动态（跨平台暂不支持合并）"}
+                </option>
+              ) : null}
+            </select>
+          ) : (
+            <input value="等待爬取数据" readOnly aria-readonly="true" />
+          )}
         </label>
         <label className="field">
           <span>分析策略</span>
@@ -351,9 +399,18 @@ export function AnalysisWorkspace({ config, setConfig, llmApiKey, setLlmApiKey, 
       </div>
 
       <div className="analysis-data-row">
-        <span className={hasComments ? "source-pill ready" : "source-pill"}>评论数据：{hasComments ? "已就绪" : "暂无"}</span>
-        <span className={hasDynamics ? "source-pill ready" : "source-pill"}>动态数据：{hasDynamics ? "已就绪" : "暂无"}</span>
-        <span className={analysisSource ? "source-pill ready" : "source-pill"}>自动匹配：{analysisSourceLabel(analysisSource)}</span>
+        <span className={hasComments ? "source-pill ready" : "source-pill"}>
+          评论数据：{hasComments ? `已就绪（${platformLabel(commentsPlatform)}）` : "暂无"}
+        </span>
+        <span className={hasDynamics ? "source-pill ready" : "source-pill"}>
+          动态数据：{hasDynamics ? "已就绪（B 站）" : "暂无"}
+        </span>
+        <span className={analysisSource ? "source-pill ready" : "source-pill"}>
+          当前分析：{analysisSourceLabel(analysisSource, analysisSource === "comments" ? commentsPlatform : undefined)}
+        </span>
+        {hasComments && hasDynamics && commentsPlatform === "douyin" ? (
+          <span className="source-pill warning">跨平台限制：仅支持单平台独立分析</span>
+        ) : null}
         <span className="source-pill">策略：{config.analysis_strategy === "sample" ? "抽样聚合" : "全量分批"}</span>
       </div>
 
@@ -407,7 +464,10 @@ export function AnalysisResultScreen({ result, onClose }: { result: AnalysisResu
       <div className="analysis-result-heading">
         <div>
           <h2 id="analysis-result-title">舆论分析结果</h2>
-          <p>{analysisSourceLabel(result.meta.source)} · {result.meta.strategy === "sample" ? "抽样聚合" : "全量分批"}</p>
+          <p>
+            {platformLabel(result.meta.platform ?? "bilibili")} · {analysisSourceLabel(result.meta.source)} ·{" "}
+            {result.meta.strategy === "sample" ? "抽样聚合" : "全量分批"}
+          </p>
         </div>
         <button className="analysis-result-close" aria-label="关闭结果大屏" onClick={closeScreen} autoFocus>
           <X size={20} />

@@ -1,8 +1,10 @@
 import { CSSProperties, Dispatch, SetStateAction } from "react";
-import { ImagePlus, RotateCcw } from "lucide-react";
+import clsx from "clsx";
+import { AlertTriangle, ImagePlus, RotateCcw } from "lucide-react";
 import { toast } from "sonner";
+import { detectCommentPlatform, platformLabel, resolveEffectivePlatform } from "../lib/platform";
 import { chooseBackground, clearBackground, readBackgroundDataUrl, setBackgroundFromPath } from "../lib/tauri";
-import type { Mode, UIConfig, WordCloudTheme } from "../types";
+import type { DouyinSessionStatus, Mode, PlatformSelection, UIConfig, WordCloudTheme } from "../types";
 import type { FormsState } from "../App";
 
 interface Props {
@@ -12,6 +14,9 @@ interface Props {
   config: UIConfig;
   setConfig: Dispatch<SetStateAction<UIConfig>>;
   setBackgroundDataUrl: Dispatch<SetStateAction<string>>;
+  douyinSessionStatus: DouyinSessionStatus;
+  douyinSessionMessage: string;
+  onOpenDouyinSession: () => void;
   onLog: (message: string) => void;
 }
 
@@ -24,6 +29,9 @@ export function TaskWorkspace({
   config,
   setConfig,
   setBackgroundDataUrl,
+  douyinSessionStatus,
+  douyinSessionMessage,
+  onOpenDouyinSession,
   onLog
 }: Props) {
   const patch = (data: Partial<FormsState>) => setForms((prev) => ({ ...prev, ...data }));
@@ -167,13 +175,63 @@ export function TaskWorkspace({
     );
   }
 
+  const detectedPlatform = detectCommentPlatform(forms.commentTarget);
+  const effectivePlatform = resolveEffectivePlatform(forms.commentPlatform, forms.commentTarget);
+  const hasPlatformMismatch =
+    forms.commentPlatform !== "auto" &&
+    detectedPlatform !== null &&
+    detectedPlatform !== forms.commentPlatform;
+
   return (
     <section className="workspace">
-      <PanelTitle title="评论爬取" subtitle="支持视频 BV/AV、动态 t.bilibili、专栏 cv 链接" />
+      <PanelTitle
+        title="评论爬取"
+        subtitle="支持 B 站 BV/AV/动态/专栏，以及抖音视频链接、v.douyin.com 短链或分享文案"
+      />
+      {douyinSessionStatus === "awaiting_verification" ? (
+        <div className="session-alert-banner" role="status">
+          <AlertTriangle size={18} />
+          <span>{douyinSessionMessage || "抖音需要安全验证，请在打开的抖音窗口中完成验证后继续。"}</span>
+          <button type="button" className="ghost-button session-alert-button" onClick={onOpenDouyinSession}>
+            打开抖音窗口
+          </button>
+        </div>
+      ) : null}
       <div className="form-grid">
         <label className="field wide">
-          <span>链接 / ID</span>
-          <input value={forms.commentTarget} onChange={(event) => patch({ commentTarget: event.target.value })} placeholder="视频 BV/AV、动态链接、专栏 CV 号或链接" />
+          <span>链接 / ID / 分享文案</span>
+          <input
+            value={forms.commentTarget}
+            onChange={(event) => patch({ commentTarget: event.target.value })}
+            placeholder={
+              forms.commentPlatform === "douyin"
+                ? "粘贴抖音视频链接、v.douyin.com 短链、分享文案或 15~20 位视频 ID"
+                : "B 站 BV/AV/动态/专栏，或抖音视频链接 / v.douyin.com 短链 / 分享文案"
+            }
+          />
+        </label>
+        <label className="field">
+          <span className="field-label-row">
+            <span>目标平台</span>
+            {forms.commentPlatform === "auto" ? (
+              <span className={clsx("platform-badge", detectedPlatform ?? "default")}>
+                {detectedPlatform ? `已识别：${platformLabel(detectedPlatform)}` : "自动识别"}
+              </span>
+            ) : null}
+          </span>
+          <select
+            value={forms.commentPlatform}
+            onChange={(event) => patch({ commentPlatform: event.target.value as PlatformSelection })}
+          >
+            <option value="auto">自动识别</option>
+            <option value="bilibili">B 站</option>
+            <option value="douyin">抖音</option>
+          </select>
+          {hasPlatformMismatch && detectedPlatform ? (
+            <small className="field-hint warning">
+              当前输入看起来属于 {platformLabel(detectedPlatform)}，将按所选平台提交
+            </small>
+          ) : null}
         </label>
         <label className="field">
           <span>最大页数</span>
@@ -185,16 +243,30 @@ export function TaskWorkspace({
             onChange={(event) => patch({ commentPages: event.target.value.replace(/\D/g, "") })}
           />
         </label>
+        {effectivePlatform === "douyin" ? (
+          <label className="field">
+            <span>排序模式</span>
+            <input
+              value="平台默认排序"
+              readOnly
+              disabled
+              aria-readonly="true"
+              title="抖音网页版评论暂不支持按时间或热度切换"
+            />
+            <small className="field-hint">抖音评论暂不支持切换时间/热度，按平台默认排序抓取</small>
+          </label>
+        ) : (
+          <label className="field">
+            <span>排序模式</span>
+            <select value={forms.sortMode} onChange={(event) => patch({ sortMode: event.target.value as FormsState["sortMode"] })}>
+              <option value="time">按时间</option>
+              <option value="hot">按热度</option>
+            </select>
+          </label>
+        )}
         <label className="check-row">
           <input type="checkbox" checked={forms.includeReplies} onChange={(event) => patch({ includeReplies: event.target.checked })} />
           <span>包含子评论 / 回复</span>
-        </label>
-        <label className="field">
-          <span>排序模式</span>
-          <select value={forms.sortMode} onChange={(event) => patch({ sortMode: event.target.value as FormsState["sortMode"] })}>
-            <option value="time">按时间</option>
-            <option value="hot">按热度</option>
-          </select>
         </label>
       </div>
     </section>

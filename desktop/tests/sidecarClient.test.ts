@@ -55,3 +55,32 @@ test("a failed matching response rejects only its request", async () => {
 
   await assert.rejects(pending, /无法识别输入/);
 });
+
+test("douyin session RPC methods resolve typed Douyin session status fields", async () => {
+  const sent: SidecarRequest[] = [];
+  const client = new SidecarClient(
+    async (request) => {
+      sent.push(request);
+    },
+    () => "request-douyin",
+  );
+
+  const pending = client.request("douyin.session.open");
+  await Promise.resolve();
+  assert.equal(sent[0].method, "douyin.session.open");
+
+  client.accept({
+    kind: "response",
+    id: "request-douyin",
+    ok: true,
+    douyin_logged_in: false,
+    douyin_session_status: "awaiting_verification",
+    window_open: true,
+    message: "请在抖音窗口中完成验证",
+  });
+
+  const response = await pending;
+  assert.equal(response.douyin_logged_in, false);
+  assert.equal(response.douyin_session_status, "awaiting_verification");
+  assert.equal(response.window_open, true);
+});
