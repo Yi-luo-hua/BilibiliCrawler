@@ -16,20 +16,29 @@ use std::time::Duration;
 
 use base64::Engine;
 use bilibili_crawler_analysis::{
-    AnalysisError, AnalysisMeta, AnalysisParams, AnalysisResult, CancelToken as AnalysisCancelToken,
-    ChartDatum, CommentInput, DeepAnalysis, DynamicInput, OverviewStats, ProgressCallback,
+    AnalysisError, AnalysisMeta, AnalysisParams, AnalysisPlatform, AnalysisResult,
+    CancelToken as AnalysisCancelToken, ChartDatum, CommentInput, DeepAnalysis, DynamicInput,
+    OverviewStats, ProgressCallback,
 };
 use bilibili_crawler_core::comment_crawler::{
     CancelToken as CrawlCancelToken, ProgressCallback as CrawlProgressCallback,
 };
+use bilibili_crawler_core::douyin::{
+    CommentPageRequest, DouyinComment, DouyinFetchError, DouyinFuture, DouyinPage,
+    DouyinTransport, DouyinVideo, ReplyPageRequest,
+};
+use bilibili_crawler_core::platform::{CrawlTarget, Platform};
 use bilibili_crawler_core::{
     ApiEndpoints, BilibiliApi, ClientConfig, Comment, CrawlError, Dynamic, RunStore, TargetInfo,
 };
-use bilibili_crawler_service::{AnalysisBackend, CommentCrawlerBackend, CrawlBackendOutput};
-use bilibilicrawler_desktop::backend::{
-    migrate_legacy_install_outputs_into, BoxFuture, DesktopBackend, DynamicCrawlResult,
-    DynamicCrawlerBackend, EventSink, QrLoginBackend, QrPollResult,
+use bilibili_crawler_service::{
+    AnalysisBackend, CommentCrawlerBackend, CrawlBackendOutput, DouyinCommentCrawlerBackend,
 };
+use bilibilicrawler_desktop::backend::{
+    migrate_legacy_install_outputs_into, BoxFuture, DesktopBackend, DouyinSessionController,
+    DynamicCrawlResult, DynamicCrawlerBackend, EventSink, QrLoginBackend, QrPollResult,
+};
+use bilibilicrawler_desktop::douyin::{DouyinSessionSnapshot, DouyinSessionStatus};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -218,6 +227,7 @@ fn sample_analysis_result() -> AnalysisResult {
             ip_locations: 5,
             missing_ip_locations: 4,
             ip_location_coverage: 0.5556,
+            ..AnalysisMeta::default()
         },
     }
 }
@@ -391,6 +401,8 @@ struct RecordedAnalysisCall {
     comment_count: usize,
     dynamic_count: usize,
     params: AnalysisParams,
+    comment_ids: Vec<Value>,
+    user_levels: Vec<Value>,
 }
 
 struct StubAnalysisBackend {
@@ -427,6 +439,8 @@ impl AnalysisBackend for StubAnalysisBackend {
                 comment_count: comments.len(),
                 dynamic_count: dynamics.len(),
                 params: params.clone(),
+                comment_ids: comments.iter().map(|c| c.comment_id.clone()).collect(),
+                user_levels: comments.iter().map(|c| c.user_level.clone()).collect(),
             });
             if let Some(cb) = progress {
                 cb("正在调用 LLM 分析第 1/1 批", 50);
@@ -1033,6 +1047,7 @@ async fn analysis_agent_delegation_display_projection_provenance_and_svg_png_exp
         title: "视频A标题".to_string(),
         owner: "作者A".to_string(),
         pubdate: Some(1_735_660_800),
+        ..Default::default()
     });
 
     let canary = "sk-desktop-secret-canary-999999";
@@ -1146,6 +1161,7 @@ async fn analysis_agent_delegation_display_projection_provenance_and_svg_png_exp
         title: "视频B标题".to_string(),
         owner: "作者B".to_string(),
         pubdate: Some(1_735_747_200),
+        ..Default::default()
     });
     crawler.set_comments(vec![sample_comment(99, false, "视频B评论", 1, "北京")]);
     let after_c2 = sink.len();
@@ -2096,4 +2112,472 @@ async fn gdi_wordcloud_start_and_inplace_rerender_switches_themes_without_llm_an
     assert_eq!(fs::read(dyn_path).unwrap(), dyn_light_bytes);
 
     server_handle.abort();
+}
+
+struct StubDouyinSession {
+    snapshot: Mutex<DouyinSessionSnapshot>,
+    open_calls: AtomicUsize,
+    check_calls: AtomicUsize,
+    close_calls: AtomicUsize,
+}
+
+impl StubDouyinSession {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            snapshot: Mutex::new(DouyinSessionSnapshot {
+                status: DouyinSessionStatus::Closed,
+                logged_in: false,
+                window_open: false,
+                message: "未登录抖音".to_string(),
+            }),
+            open_calls: AtomicUsize::new(0),
+            check_calls: AtomicUsize::new(0),
+            close_calls: AtomicUsize::new(0),
+        })
+    }
+}
+
+impl DouyinSessionController for StubDouyinSession {
+    fn open_session<'a>(&'a self) -> BoxFuture<'a, Result<DouyinSessionSnapshot, String>> {
+        Box::pin(async move {
+            self.open_calls.fetch_add(1, Ordering::SeqCst);
+            let mut st = self.snapshot.lock().unwrap();
+            *st = DouyinSessionSnapshot {
+                status: DouyinSessionStatus::Ready,
+                logged_in: true,
+                window_open: true,
+                message: "抖音会话已就绪".to_string(),
+            };
+            Ok(st.clone())
+        })
+    }
+
+    fn check_status<'a>(&'a self) -> BoxFuture<'a, DouyinSessionSnapshot> {
+        Box::pin(async move {
+            self.check_calls.fetch_add(1, Ordering::SeqCst);
+            self.snapshot.lock().unwrap().clone()
+        })
+    }
+
+    fn close_session<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.close_calls.fetch_add(1, Ordering::SeqCst);
+            let mut st = self.snapshot.lock().unwrap();
+            *st = DouyinSessionSnapshot {
+                status: DouyinSessionStatus::Closed,
+                logged_in: false,
+                window_open: false,
+                message: "已关闭抖音会话".to_string(),
+            };
+            Ok(())
+        })
+    }
+}
+
+#[derive(Clone)]
+struct FakeDesktopDouyinTransport {
+    fail_second_page: Arc<AtomicBool>,
+}
+
+impl FakeDesktopDouyinTransport {
+    fn new(fail_second_page: bool) -> Self {
+        Self {
+            fail_second_page: Arc::new(AtomicBool::new(fail_second_page)),
+        }
+    }
+
+    fn set_fail_second_page(&self, fail: bool) {
+        self.fail_second_page.store(fail, Ordering::SeqCst);
+    }
+}
+
+impl DouyinTransport for FakeDesktopDouyinTransport {
+    fn resolve_video<'a>(
+        &'a self,
+        target: &'a CrawlTarget,
+        _cancel: &'a CrawlCancelToken,
+    ) -> DouyinFuture<'a, DouyinVideo> {
+        let aweme_id = match target {
+            CrawlTarget::DouyinVideo { aweme_id, .. } => aweme_id.clone(),
+            _ => "7401234567890123456".to_string(),
+        };
+        Box::pin(async move {
+            Ok(DouyinVideo {
+                aweme_id: aweme_id.clone(),
+                canonical_url: format!("https://www.douyin.com/video/{aweme_id}"),
+                title: "桌面抖音测试视频".to_string(),
+                owner: "抖音作者桌面".to_string(),
+                create_time: Some(1_735_660_800),
+            })
+        })
+    }
+
+    fn fetch_comments<'a>(
+        &'a self,
+        req: &'a CommentPageRequest,
+        _cancel: &'a CrawlCancelToken,
+    ) -> DouyinFuture<'a, DouyinPage> {
+        let cursor = req.cursor.clone();
+        let aweme_id = req.aweme_id.clone();
+        let fail_second = self.fail_second_page.load(Ordering::SeqCst);
+        Box::pin(async move {
+            if cursor == "20" && fail_second {
+                return Err(DouyinFetchError::RateLimited(Some(5)));
+            }
+            if cursor == "0" {
+                Ok(DouyinPage {
+                    comments: vec![DouyinComment {
+                        cid: "7401234567890123456".to_string(),
+                        aweme_id,
+                        root_cid: "7401234567890123456".to_string(),
+                        parent_cid: None,
+                        user_id: None,
+                        nickname: "抖音桌面上甲".to_string(),
+                        text: "第一条桌面抖音评论".to_string(),
+                        like_count: 33,
+                        reply_count: 1,
+                        create_time: 1_735_660_800,
+                        ip_location: None,
+                        has_non_text_attachment: false,
+                    }],
+                    next_cursor: Some("20".to_string()),
+                    has_more: true,
+                    skipped_non_text: 0,
+                })
+            } else {
+                Ok(DouyinPage {
+                    comments: vec![],
+                    next_cursor: None,
+                    has_more: false,
+                    skipped_non_text: 0,
+                })
+            }
+        })
+    }
+
+    fn fetch_replies<'a>(
+        &'a self,
+        req: &'a ReplyPageRequest,
+        _cancel: &'a CrawlCancelToken,
+    ) -> DouyinFuture<'a, DouyinPage> {
+        let aweme_id = req.aweme_id.clone();
+        let parent_cid = req.comment_id.clone();
+        Box::pin(async move {
+            Ok(DouyinPage {
+                comments: vec![DouyinComment {
+                    cid: "7409876543210987654".to_string(),
+                    aweme_id,
+                    root_cid: parent_cid.clone(),
+                    parent_cid: Some(parent_cid),
+                    user_id: None,
+                    nickname: "抖音桌面乙".to_string(),
+                    text: "桌面子回复评论".to_string(),
+                    like_count: 9,
+                    reply_count: 0,
+                    create_time: 1_735_660_900,
+                    ip_location: None,
+                    has_non_text_attachment: false,
+                }],
+                next_cursor: None,
+                has_more: false,
+                skipped_non_text: 0,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn douyin_headless_rpc_session_crawl_partial_csv_analysis_and_mixed_guard() {
+    let dir = TempDir::new().unwrap();
+    let store = RunStore::new(Some(dir.path().join("runs"))).unwrap();
+    let sink = RecordingSink::new();
+    let transport = FakeDesktopDouyinTransport::new(true);
+    let douyin_backend = Arc::new(
+        DouyinCommentCrawlerBackend::new(transport.clone()).with_page_delay(Duration::ZERO),
+    );
+    let douyin_session = StubDouyinSession::new();
+    let analysis_stub = StubAnalysisBackend::new(sample_analysis_result());
+    let dynamic_stub = StubDynamicCrawler::new(vec![Dynamic {
+        dynamic_id: "dyn-bili-1".to_string(),
+        dynamic_type: "DYNAMIC_TYPE_WORD".to_string(),
+        content: "一条 B 站动态".to_string(),
+        username: "B站作者".to_string(),
+        timestamp: 1_735_660_800,
+        publish_time: "2025-01-01 00:00:00".to_string(),
+        like_count: 10,
+        comment_count: 2,
+        forward_count: 1,
+    }]);
+
+    let rt = tokio::runtime::Handle::current();
+    let backend = DesktopBackend::builder(Arc::clone(&sink) as Arc<dyn EventSink>, rt)
+        .store(store.clone())
+        .crawler_backend(StubCommentCrawler::new(vec![]))
+        .douyin_backend(douyin_backend)
+        .douyin_session(Arc::clone(&douyin_session) as Arc<dyn DouyinSessionController>)
+        .dynamic_backend(dynamic_stub)
+        .analysis_backend(Arc::clone(&analysis_stub) as Arc<dyn AnalysisBackend>)
+        .build()
+        .unwrap();
+
+    // 1. session.status + douyin.session.{open,status,close}
+    backend
+        .dispatch(json!({ "id": "sess-0", "method": "session.status", "params": {} }))
+        .unwrap();
+    let s0 = sink.wait_response("sess-0").await;
+    assert_eq!(s0["ok"], true);
+    assert_eq!(s0["douyin_logged_in"], false);
+    assert_eq!(s0["douyin_session_status"], "closed");
+
+    backend
+        .dispatch(json!({ "id": "dy-open", "method": "douyin.session.open", "params": {} }))
+        .unwrap();
+    let opened = sink.wait_response("dy-open").await;
+    assert_eq!(opened["ok"], true);
+    assert_eq!(opened["status"], "ready");
+    assert_eq!(opened["logged_in"], true);
+    assert_eq!(opened["douyin_logged_in"], true);
+    assert_eq!(opened["douyin_session_status"], "ready");
+
+    backend
+        .dispatch(json!({ "id": "dy-stat", "method": "douyin.session.status", "params": {} }))
+        .unwrap();
+    let dstat = sink.wait_response("dy-stat").await;
+    assert_eq!(dstat["logged_in"], true);
+    assert_eq!(dstat["status"], "ready");
+
+    backend
+        .dispatch(json!({ "id": "sess-1", "method": "session.status", "params": {} }))
+        .unwrap();
+    let s1 = sink.wait_response("sess-1").await;
+    assert_eq!(s1["douyin_logged_in"], true);
+    assert_eq!(s1["douyin_session_status"], "ready");
+
+    backend
+        .dispatch(json!({ "id": "dy-close", "method": "douyin.session.close", "params": {} }))
+        .unwrap();
+    let closed = sink.wait_response("dy-close").await;
+    assert_eq!(closed["ok"], true);
+    assert_eq!(closed["status"], "closed");
+    assert_eq!(closed["logged_in"], false);
+
+    // 2. Partial Douyin crawl -> emits partial(platform="douyin"), exports Douyin CSV cleanly.
+    let after_p = sink.len();
+    backend
+        .dispatch(json!({
+            "id": "dy-partial",
+            "method": "comments.start",
+            "params": {
+                "input": "7401234567890123456",
+                "platform": "douyin",
+                "max_pages": 5,
+                "include_replies": true,
+                "sort_mode": 0
+            }
+        }))
+        .unwrap();
+    assert_eq!(sink.wait_response("dy-partial").await["ok"], true);
+    sink.wait_idle(after_p, "comments").await;
+
+    let partial_ev = sink.frames()[after_p..]
+        .iter()
+        .find(|f| f["event"] == "partial" && f["mode"] == "comments")
+        .expect("partial event expected")
+        .clone();
+    assert_eq!(partial_ev["platform"], "douyin");
+    assert_eq!(partial_ev["count"], 2);
+    assert_eq!(backend.last_comment_platform(), Platform::Douyin);
+
+    let partial_csv = dir.path().join("douyin_partial.csv");
+    backend
+        .dispatch(json!({
+            "id": "exp-partial",
+            "method": "export.csv",
+            "params": { "kind": "comments", "path": partial_csv.to_string_lossy() }
+        }))
+        .unwrap();
+    assert_eq!(sink.wait_response("exp-partial").await["ok"], true);
+    let partial_csv_text = fs::read_to_string(&partial_csv).unwrap();
+    assert!(partial_csv_text.starts_with('\u{FEFF}'));
+    assert!(partial_csv_text.contains("7401234567890123456"));
+    assert!(partial_csv_text.contains("7409876543210987654"));
+    assert!(partial_csv_text.contains("视频ID,是否回复"));
+    assert!(!partial_csv_text.contains("用户等级"));
+
+    // 3. Mixed-platform "all" rejection (explicit "all" and "auto") when Bilibili dynamics also exist.
+    let after_dyn = sink.len();
+    backend
+        .dispatch(json!({
+            "id": "dyn-1",
+            "method": "dynamics.start",
+            "params": { "mode": "user", "uid": 1001, "max_pages": 1 }
+        }))
+        .unwrap();
+    assert_eq!(sink.wait_response("dyn-1").await["ok"], true);
+    sink.wait_idle(after_dyn, "dynamics").await;
+
+    for (req_id, src) in [("mix-all", json!("all")), ("mix-auto", json!(null))] {
+        let mut analysis_params = json!({
+            "llm_config": {
+                "api_key": "sk-test-douyin-rpc",
+                "model": "mock",
+                "base_url": "https://example.invalid/v1"
+            }
+        });
+        if !src.is_null() {
+            analysis_params["source"] = src;
+        }
+        backend
+            .dispatch(json!({
+                "id": req_id,
+                "method": "analysis.start",
+                "params": analysis_params
+            }))
+            .unwrap();
+        let rej = sink.wait_response(req_id).await;
+        assert_eq!(rej["ok"], false, "mixed {req_id} must reject cleanly");
+        assert!(rej["error"]
+            .as_str()
+            .unwrap()
+            .contains("不能将抖音评论与 B 站动态混合分析"));
+    }
+    assert!(analysis_stub.calls.lock().unwrap().is_empty());
+
+    // Dynamics-only analysis IS allowed alongside Douyin comments and targets Bilibili!
+    let after_dyn_an = sink.len();
+    backend
+        .dispatch(json!({
+            "id": "an-dyn-only",
+            "method": "analysis.start",
+            "params": {
+                "source": "dynamics",
+                "llm_config": {
+                    "api_key": "sk-test-douyin-rpc",
+                    "model": "mock",
+                    "base_url": "https://example.invalid/v1"
+                }
+            }
+        }))
+        .unwrap();
+    assert_eq!(sink.wait_response("an-dyn-only").await["ok"], true);
+    sink.wait_idle(after_dyn_an, "analysis").await;
+    {
+        let calls = analysis_stub.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params.platform, AnalysisPlatform::Bilibili);
+    }
+
+    // 4. Full Douyin crawl with platform="auto" -> finished(platform="douyin"), final export.csv,
+    //    and persisted-run analysis.start (source="comments").
+    transport.set_fail_second_page(false);
+    let after_full = sink.len();
+    backend
+        .dispatch(json!({
+            "id": "dy-auto",
+            "method": "comments.start",
+            "params": {
+                "input": "https://www.douyin.com/video/7401234567890123456",
+                "platform": "auto",
+                "max_pages": 5,
+                "include_replies": true,
+                "sort_mode": 0
+            }
+        }))
+        .unwrap();
+    assert_eq!(sink.wait_response("dy-auto").await["ok"], true);
+    sink.wait_idle(after_full, "comments").await;
+
+    let fin_ev = sink.frames()[after_full..]
+        .iter()
+        .find(|f| f["event"] == "finished" && f["mode"] == "comments")
+        .expect("finished comments event expected")
+        .clone();
+    assert_eq!(fin_ev["platform"], "douyin");
+    assert_eq!(fin_ev["count"], 2);
+    assert!(!backend.last_comment_run_id().is_empty());
+
+    let final_csv = dir.path().join("douyin_final.csv");
+    backend
+        .dispatch(json!({
+            "id": "exp-final",
+            "method": "export.csv",
+            "params": { "kind": "comments", "path": final_csv.to_string_lossy() }
+        }))
+        .unwrap();
+    assert_eq!(sink.wait_response("exp-final").await["ok"], true);
+    let final_csv_text = fs::read_to_string(&final_csv).unwrap();
+    assert!(final_csv_text.contains("7401234567890123456"));
+    assert!(final_csv_text.contains("7409876543210987654"));
+    assert!(final_csv_text.contains("视频ID,是否回复"));
+    assert!(!final_csv_text.contains("用户等级"));
+
+    let after_run_an = sink.len();
+    backend
+        .dispatch(json!({
+            "id": "an-run-dy",
+            "method": "analysis.start",
+            "params": {
+                "source": "comments",
+                "llm_config": {
+                    "api_key": "sk-test-douyin-rpc",
+                    "model": "mock",
+                    "base_url": "https://example.invalid/v1"
+                }
+            }
+        }))
+        .unwrap();
+    assert_eq!(sink.wait_response("an-run-dy").await["ok"], true);
+    sink.wait_idle(after_run_an, "analysis").await;
+    {
+        let calls = analysis_stub.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].params.platform, AnalysisPlatform::Douyin);
+        assert_eq!(calls[1].comment_ids[0], json!("7401234567890123456"));
+        assert_eq!(calls[1].user_levels[0], Value::Null);
+    }
+
+    // 5. Direct in-memory Douyin analysis path (seed_in_memory_platform_comments).
+    backend.seed_in_memory_platform_comments(
+        Platform::Douyin,
+        vec![Comment {
+            comment_id: 7_405_555_555_555_555_555,
+            root_id: 7_405_555_555_555_555_555,
+            parent_id: Some(0),
+            is_reply: false,
+            video_oid: 7_401_234_567_890_123_456,
+            user_id: None,
+            username: "直接分析用户".to_string(),
+            user_level: 0,
+            content: "直接抖音分析文本".to_string(),
+            like_count: 11,
+            reply_count: 0,
+            ctime: 1_735_660_800,
+            ctime_text: "2025-01-01 00:00:00".to_string(),
+            ip_location: String::new(),
+        }],
+    );
+    let after_direct_an = sink.len();
+    backend
+        .dispatch(json!({
+            "id": "an-direct-dy",
+            "method": "analysis.start",
+            "params": {
+                "source": "comments",
+                "llm_config": {
+                    "api_key": "sk-test-douyin-rpc",
+                    "model": "mock",
+                    "base_url": "https://example.invalid/v1"
+                }
+            }
+        }))
+        .unwrap();
+    assert_eq!(sink.wait_response("an-direct-dy").await["ok"], true);
+    sink.wait_idle(after_direct_an, "analysis").await;
+    {
+        let calls = analysis_stub.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2].params.platform, AnalysisPlatform::Douyin);
+        assert_eq!(calls[2].comment_ids[0], json!("7405555555555555555"));
+        assert_eq!(calls[2].user_levels[0], Value::Null);
+    }
 }

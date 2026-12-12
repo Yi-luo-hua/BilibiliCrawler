@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine;
-use bilibili_crawler_analysis::aggregation::NO_LOCATION_WARNING;
+use bilibili_crawler_analysis::aggregation::{DOUYIN_NO_LOCATION_WARNING, NO_LOCATION_WARNING};
 use bilibili_crawler_analysis::types::{
-    AnalysisMeta, AnalysisParams, AnalysisResult, CancelToken as AnalysisCancelToken, ChartDatum,
-    CommentInput, CustomAnalysisModule, DynamicInput, OverviewStats, AGENT_CHART_KEYS,
-    ALL_CHART_KEYS,
+    AnalysisMeta, AnalysisParams, AnalysisPlatform, AnalysisResult,
+    CancelToken as AnalysisCancelToken, ChartDatum, CommentInput, CustomAnalysisModule,
+    DynamicInput, OverviewStats, AGENT_CHART_KEYS, ALL_CHART_KEYS,
 };
 use bilibili_crawler_analysis::AnalysisError;
 use bilibili_crawler_core::api::BilibiliApi;
@@ -18,15 +18,21 @@ use bilibili_crawler_core::comment_crawler::{
     CancelToken as CrawlCancelToken, ProgressCallback as CrawlProgressCallback,
 };
 use bilibili_crawler_core::config::{ApiEndpoints, ClientConfig};
+use bilibili_crawler_core::douyin::{
+    CommentPageRequest, DouyinComment, DouyinFuture, DouyinPage, DouyinTransport, DouyinVideo,
+    ReplyPageRequest,
+};
 use bilibili_crawler_core::models::{
     CallerPolicy, Comment, Dynamic, ErrorCode, EventKind, RunStatus, TargetInfo, TaskEvent,
     MAX_PAGES_UNLIMITED,
 };
+use bilibili_crawler_core::platform::{CrawlTarget, Platform};
 use bilibili_crawler_core::run_store::RunStore;
 use bilibili_crawler_core::LlmCredentials;
 use bilibili_crawler_service::{
-    comments_to_inputs, dynamics_to_inputs, AgentService, AnalysisBackend, AnalyzeRequest,
-    CommentCrawlerBackend, CrawlAndAnalyzeRequest, CrawlBackendOutput, DefaultAnalysisBackend,
+    comments_to_inputs, comments_to_inputs_for, dynamics_to_inputs, AgentService, AnalysisBackend,
+    AnalyzeRequest, CommentCrawlerBackend, CrawlAndAnalyzeRequest, CrawlBackendOutput,
+    CrawlRequest, DefaultAnalysisBackend, DouyinCommentCrawlerBackend,
 };
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -108,6 +114,7 @@ fn default_target_info() -> TargetInfo {
         title: "测试视频标题".to_string(),
         owner: "测试UP主".to_string(),
         pubdate: Some(1_735_660_800),
+        ..Default::default()
     }
 }
 
@@ -1521,4 +1528,312 @@ async fn corrupt_word_cloud_warns_and_strips_dead_markdown_link() {
     assert!(!run_dir.join("assets").join("word_cloud.png").exists());
     let report = std::fs::read_to_string(run_dir.join("report.md")).unwrap();
     assert!(!report.contains("assets/word_cloud.png"));
+}
+
+#[derive(Clone)]
+struct FakeDouyinTransport {
+    aweme_id: String,
+    comments: Vec<DouyinComment>,
+    replies: Vec<DouyinComment>,
+}
+
+impl DouyinTransport for FakeDouyinTransport {
+    fn resolve_video<'a>(
+        &'a self,
+        target: &'a CrawlTarget,
+        _cancel: &'a CrawlCancelToken,
+    ) -> DouyinFuture<'a, DouyinVideo> {
+        let aweme_id = match target {
+            CrawlTarget::DouyinVideo { aweme_id, .. } => aweme_id.clone(),
+            _ => self.aweme_id.clone(),
+        };
+        Box::pin(async move {
+            Ok(DouyinVideo {
+                aweme_id: aweme_id.clone(),
+                canonical_url: format!("https://www.douyin.com/video/{aweme_id}"),
+                title: "抖音测试视频标题".to_string(),
+                owner: "抖音作者A".to_string(),
+                create_time: Some(1_735_660_800),
+            })
+        })
+    }
+
+    fn fetch_comments<'a>(
+        &'a self,
+        _req: &'a CommentPageRequest,
+        _cancel: &'a CrawlCancelToken,
+    ) -> DouyinFuture<'a, DouyinPage> {
+        let page = DouyinPage {
+            comments: self.comments.clone(),
+            next_cursor: None,
+            has_more: false,
+            skipped_non_text: 0,
+        };
+        Box::pin(async move { Ok(page) })
+    }
+
+    fn fetch_replies<'a>(
+        &'a self,
+        _req: &'a ReplyPageRequest,
+        _cancel: &'a CrawlCancelToken,
+    ) -> DouyinFuture<'a, DouyinPage> {
+        let page = DouyinPage {
+            comments: self.replies.clone(),
+            next_cursor: None,
+            has_more: false,
+            skipped_non_text: 0,
+        };
+        Box::pin(async move { Ok(page) })
+    }
+}
+
+#[tokio::test]
+async fn douyin_preflight_missing_backend_leaves_no_orphan_and_supports_full_lifecycle() {
+    let tmp = TempDir::new().unwrap();
+    let store = RunStore::new(Some(tmp.path().to_path_buf())).unwrap();
+
+    // 1. Service without douyin_backend rejects Douyin live crawl before touching disk.
+    let cli_like = AgentService::builder()
+        .store(store.clone())
+        .crawler_backend(MockCrawlerBackend::new(sample_comments(true)))
+        .credentials_resolver(fake_credentials)
+        .policy(CallerPolicy::agent())
+        .build()
+        .unwrap();
+
+    let err_crawl = cli_like
+        .start_crawl("https://www.douyin.com/video/7401234567890123456")
+        .unwrap_err();
+    assert_eq!(err_crawl.code, ErrorCode::InvalidInput);
+    assert!(err_crawl.message.contains("不支持抖音交互式爬取"));
+    assert!(
+        store.list_runs(20).is_empty(),
+        "preflight Douyin rejection must not create orphan run directories"
+    );
+
+    let err_ca = cli_like
+        .start_crawl_and_analyze("https://v.douyin.com/mockShortLink/")
+        .unwrap_err();
+    assert_eq!(err_ca.code, ErrorCode::InvalidInput);
+    assert!(store.list_runs(20).is_empty());
+
+    // 2. Service WITH DouyinCommentCrawlerBackend + real DefaultAnalysisBackend against mock LLM server.
+    let llm_handler: RouteHandler = Arc::new(|method, target, _body| {
+        let is_chat = method == "POST" && target.ends_with("/chat/completions");
+        Box::pin(async move {
+            if is_chat {
+                let llm_json = json!({
+                    "summary": "抖音观众讨论热烈，整体反馈正向。",
+                    "sentiment_counts": [
+                        {"name": "正向", "value": 2},
+                        {"name": "中性", "value": 0},
+                        {"name": "负向", "value": 0}
+                    ],
+                    "topic_counts": [{"name": "内容体验", "value": 2}],
+                    "word_counts": [
+                        {"name": "视频", "value": 8},
+                        {"name": "清晰", "value": 6}
+                    ],
+                    "insights": ["主评论和回复都给出了正向反馈"],
+                    "risk_points": [],
+                    "notable_quotes": ["抖音主评论非常真实"],
+                    "deep_analysis": {
+                        "sociology": "短视频评论区互动直接。",
+                        "psychology": "共鸣驱动留言意愿。",
+                        "philosophy": "简洁信息传播迅速。"
+                    }
+                });
+                return (
+                    200,
+                    json!({
+                        "choices": [{
+                            "message": { "content": llm_json.to_string() }
+                        }]
+                    })
+                    .to_string(),
+                );
+            }
+            (404, json!({"error": "not found"}).to_string())
+        })
+    });
+    let llm_server = spawn_mock_http_server(llm_handler).await;
+
+    let transport = FakeDouyinTransport {
+        aweme_id: "7401234567890123456".to_string(),
+        comments: vec![DouyinComment {
+            cid: "7401234567890123456".to_string(),
+            aweme_id: "7401234567890123456".to_string(),
+            root_cid: "7401234567890123456".to_string(),
+            parent_cid: None,
+            user_id: None,
+            nickname: "抖音用户甲".to_string(),
+            text: "抖音主评论非常真实".to_string(),
+            like_count: 18,
+            reply_count: 1,
+            create_time: 1_735_660_800,
+            ip_location: None,
+            has_non_text_attachment: false,
+        }],
+        replies: vec![DouyinComment {
+            cid: "7409876543210987654".to_string(),
+            aweme_id: "7401234567890123456".to_string(),
+            root_cid: "7401234567890123456".to_string(),
+            parent_cid: Some("7401234567890123456".to_string()),
+            user_id: None,
+            nickname: "抖音用户乙".to_string(),
+            text: "确实如此，赞同！".to_string(),
+            like_count: 5,
+            reply_count: 0,
+            create_time: 1_735_660_900,
+            ip_location: None,
+            has_non_text_attachment: false,
+        }],
+    };
+    let douyin_backend = Arc::new(
+        DouyinCommentCrawlerBackend::new(transport).with_page_delay(Duration::ZERO),
+    );
+    let llm_base = format!("{}/v1", llm_server.addr);
+    let service = AgentService::builder()
+        .store(store.clone())
+        .crawler_backend(MockCrawlerBackend::new(Vec::new()))
+        .douyin_backend(douyin_backend)
+        .policy(CallerPolicy::desktop())
+        .retain_outcome(true)
+        .credentials_resolver(move || {
+            Ok(LlmCredentials::new(
+                TEST_SECRET_KEY,
+                &llm_base,
+                "mock-gpt",
+                "test",
+            ))
+        })
+        .build()
+        .unwrap();
+
+    // 2a. Crawl Douyin comments via raw 19-digit ID + explicit Platform::Douyin hint.
+    let crawled_snap = service
+        .start_crawl(
+            CrawlRequest::new("7401234567890123456")
+                .with_platform(Platform::Douyin)
+                .with_sort_mode(2)
+                .with_max_pages(2),
+        )
+        .unwrap();
+    let crawled = service
+        .wait(&crawled_snap.task_id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(crawled.status, RunStatus::Completed, "{:?}", crawled.error);
+    assert_eq!(crawled.counts.get("comments"), Some(&2));
+    assert!(
+        crawled
+            .warnings
+            .iter()
+            .any(|w| w == DOUYIN_NO_LOCATION_WARNING),
+        "Douyin empty IP warning expected, got {:?}",
+        crawled.warnings
+    );
+    for w in &crawled.warnings {
+        assert!(!w.contains("BILIBILI_COOKIE") && !w.contains("SESSDATA") && !w.contains("--cookie"));
+    }
+
+    let manifest_after_crawl = store.read_manifest(&crawled.run_id).unwrap();
+    assert_eq!(manifest_after_crawl["platform"], json!("douyin"));
+    assert_eq!(manifest_after_crawl["comment_encoding"], json!("douyin_v1"));
+    assert_eq!(
+        manifest_after_crawl["params"]["effective_sort"],
+        json!("platform_default")
+    );
+    assert_eq!(
+        manifest_after_crawl["target"]["external_id"],
+        json!("7401234567890123456")
+    );
+
+    let run_dir = store.run_dir(&crawled.run_id, false).unwrap();
+    let comments_json = std::fs::read_to_string(run_dir.join("comments.json")).unwrap();
+    assert!(comments_json.contains("\"7401234567890123456\""));
+    assert!(comments_json.contains("\"7409876543210987654\""));
+    assert!(comments_json.contains("\"user_level\": null"));
+    let comments_csv = std::fs::read_to_string(run_dir.join("comments.csv")).unwrap();
+    assert!(comments_csv.contains("7401234567890123456"));
+    assert!(comments_csv.contains("7409876543210987654"));
+    assert!(comments_csv.contains("视频ID,是否回复"));
+    assert!(!comments_csv.contains("用户等级"));
+
+    let outcome = service.take_outcome(&crawled.task_id).unwrap();
+    let douyin_inputs = comments_to_inputs_for(Platform::Douyin, &outcome.comments);
+    assert_eq!(
+        douyin_inputs[0].comment_id,
+        Value::String("7401234567890123456".to_string())
+    );
+    assert_eq!(douyin_inputs[0].user_level, Value::Null);
+
+    // 2b. Re-analyze persisted Douyin run (verifies load_platform_comments, AnalysisPlatform::Douyin,
+    //     omitted level_distribution, schema_version == 2, and preserved TargetInfo).
+    let re_snap = service
+        .start_analyze(AnalyzeRequest::new(&crawled.run_id).with_strategy("full"))
+        .unwrap();
+    let reanalyzed = service
+        .wait(&re_snap.task_id, Duration::from_secs(10))
+        .await
+        .unwrap();
+    assert_eq!(
+        reanalyzed.status,
+        RunStatus::Completed,
+        "{:?}",
+        reanalyzed.error
+    );
+    for w in &reanalyzed.warnings {
+        assert!(!w.contains("BILIBILI_COOKIE") && !w.contains("SESSDATA") && !w.contains("--cookie"));
+    }
+
+    let re_outcome = service.take_outcome(&re_snap.task_id).unwrap();
+    let re_analysis = re_outcome.analysis.as_ref().unwrap();
+    assert_eq!(re_analysis.meta.platform, AnalysisPlatform::Douyin);
+    let display = re_analysis.to_display_json();
+    assert!(
+        display.get("level_distribution").is_none(),
+        "Douyin analysis must omit level_distribution chart"
+    );
+
+    let manifest_after_analyze = store.read_manifest(&crawled.run_id).unwrap();
+    assert_eq!(
+        manifest_after_analyze.get("schema_version").and_then(Value::as_i64),
+        Some(2)
+    );
+    assert_eq!(manifest_after_analyze["platform"], json!("douyin"));
+    assert_eq!(manifest_after_analyze["comment_encoding"], json!("douyin_v1"));
+    let report_md = std::fs::read_to_string(run_dir.join("report.md")).unwrap();
+    assert!(!report_md.contains("UP 主"));
+    assert_eq!(
+        service
+            .report_context(&crawled.run_id, &outcome.comments)
+            .platform,
+        AnalysisPlatform::Douyin
+    );
+
+    // 2c. Also verify MockAnalysisBackend receives AnalysisPlatform::Douyin on analyze-run.
+    let mock_analysis = MockAnalysisBackend::ok("douyin mock check");
+    let inspector = AgentService::builder()
+        .store(store.clone())
+        .analysis_backend(mock_analysis.clone() as Arc<dyn AnalysisBackend>)
+        .credentials_resolver(fake_credentials)
+        .policy(CallerPolicy::agent())
+        .build()
+        .unwrap();
+    let inspect_snap = inspector
+        .start_analyze(AnalyzeRequest::new(&crawled.run_id))
+        .unwrap();
+    let inspect_done = inspector
+        .wait(&inspect_snap.task_id, Duration::from_secs(5))
+        .await
+        .unwrap();
+    assert_eq!(inspect_done.status, RunStatus::Completed);
+    let recorded = mock_analysis.params();
+    assert_eq!(recorded[0].platform, AnalysisPlatform::Douyin);
+    let manifest_after_inspect = store.read_manifest(&crawled.run_id).unwrap();
+    assert_eq!(
+        manifest_after_inspect["target"]["external_id"],
+        json!("7401234567890123456")
+    );
 }

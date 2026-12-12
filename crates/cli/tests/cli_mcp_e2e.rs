@@ -13,8 +13,9 @@ use bilibili_crawler_core::comment_crawler::{
     CancelToken as CrawlCancelToken, ProgressCallback as CrawlProgressCallback,
 };
 use bilibili_crawler_core::models::{
-    Comment, RunStatus, TargetInfo, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,
+    Comment, RunStatus, TargetInfo, TaskKind, UNTRUSTED_CLOSE, UNTRUSTED_OPEN,
 };
+use bilibili_crawler_core::platform::{CommentEncoding, Platform};
 use bilibili_crawler_core::run_store::RunStore;
 use bilibili_crawler_core::LlmCredentials;
 use bilibili_crawler_service::{
@@ -1205,6 +1206,7 @@ impl CommentCrawlerBackend for GatedCrawler {
                     title: "门控视频".to_string(),
                     owner: "UP".to_string(),
                     pubdate: Some(1_735_660_800),
+                    ..Default::default()
                 }),
                 reply_warnings: Vec::new(),
                 error: None,
@@ -1462,4 +1464,251 @@ async fn mcp_subprocess_provider_failure_recovery_and_protocol_errors() {
     let with_sess_val: Value = serde_json::from_str(&with_sess_raw).unwrap();
     assert_eq!(with_sess_val["bilibili_login"]["configured"], json!(true));
     assert_eq!(with_sess_val["bilibili_login"]["has_sessdata"], json!(true));
+}
+
+#[tokio::test]
+async fn cli_and_mcp_reject_live_douyin_crawl_and_support_analyze_run_on_persisted_douyin_run() {
+    let tmp = TempDir::new().unwrap();
+    let runs_dir = tmp.path().join("douyin-cli-mcp-runs");
+    let server = spawn_mock_server(bilibili_and_llm_handler()).await;
+
+    let mut env = clean_env();
+    env.insert(
+        "BILIBILI_AGENT_RUNS_DIR".to_string(),
+        runs_dir.to_string_lossy().to_string(),
+    );
+    env.insert("BILIBILI_API_BASE_URL".to_string(), server.base_url.clone());
+    env.insert("BILIBILI_LLM_API_KEY".to_string(), MCP_KEY.to_string());
+    env.insert(
+        "BILIBILI_LLM_BASE_URL".to_string(),
+        format!("{}/v1", server.base_url),
+    );
+    env.insert("BILIBILI_LLM_MODEL".to_string(), "mock-model".to_string());
+
+    let store = RunStore::new(Some(runs_dir.clone())).unwrap();
+
+    // 1. CLI rejects live Douyin crawl cleanly with INVALID_INPUT and leaves no orphan run dirs.
+    for cmd in [
+        vec!["crawl-comments", "https://www.douyin.com/video/7401234567890123456"],
+        vec!["crawl-and-analyze", "https://v.douyin.com/shortMock123/"],
+    ] {
+        let out = run_bin(&cmd, &env).await;
+        assert_ne!(out.status.code(), Some(0), "cmd={cmd:?} must reject Douyin live crawl");
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(combined.contains("INVALID_INPUT"), "output={combined}");
+        assert!(combined.contains("不支持抖音交互式爬取"), "output={combined}");
+        assert!(
+            store.list_runs(20).is_empty(),
+            "rejected live Douyin crawl must not leave orphan run dirs"
+        );
+    }
+
+    // 2. Persist a valid Douyin run manually via RunStore and exercise CLI list-runs + analyze-run.
+    let run_id = "20261212-120000-deadbeef";
+    store
+        .create_run(
+            run_id,
+            TaskKind::Crawl,
+            &json!({
+                "url": "https://www.douyin.com/video/7401234567890123456",
+                "platform": "douyin",
+                "comment_encoding": "douyin_v1",
+                "effective_sort": "platform_default",
+            }),
+        )
+        .unwrap();
+
+    let dy_comments = vec![
+        Comment {
+            comment_id: 7_401_234_567_890_123_456,
+            root_id: 7_401_234_567_890_123_456,
+            parent_id: Some(0),
+            is_reply: false,
+            video_oid: 7_401_234_567_890_123_456,
+            user_id: None,
+            username: "抖音用户1".to_string(),
+            user_level: 0,
+            content: "持久化抖音评论测试一".to_string(),
+            like_count: 25,
+            reply_count: 1,
+            ctime: 1_735_660_800,
+            ctime_text: "2025-01-01 00:00:00".to_string(),
+            ip_location: String::new(),
+        },
+        Comment {
+            comment_id: 7_409_876_543_210_987_654,
+            root_id: 7_401_234_567_890_123_456,
+            parent_id: Some(7_401_234_567_890_123_456),
+            is_reply: true,
+            video_oid: 7_401_234_567_890_123_456,
+            user_id: None,
+            username: "抖音用户2".to_string(),
+            user_level: 0,
+            content: "持久化抖音回复测试二".to_string(),
+            like_count: 7,
+            reply_count: 0,
+            ctime: 1_735_660_900,
+            ctime_text: "2025-01-01 00:01:40".to_string(),
+            ip_location: String::new(),
+        },
+    ];
+    let artifacts = store
+        .save_platform_comments(run_id, CommentEncoding::DouyinV1, &dy_comments)
+        .unwrap();
+    let mut manifest_patch = serde_json::Map::new();
+    manifest_patch.insert("status".to_string(), json!("completed"));
+    manifest_patch.insert("stage".to_string(), json!("评论爬取完成"));
+    manifest_patch.insert(
+        "target".to_string(),
+        json!({
+            "platform": Platform::Douyin.as_str(),
+            "external_id": "7401234567890123456",
+            "canonical_url": "https://www.douyin.com/video/7401234567890123456",
+            "title": "持久化抖音测试视频",
+            "owner": "抖音作者",
+            "pubdate": 1_735_660_800i64,
+        }),
+    );
+    manifest_patch.insert(
+        "counts".to_string(),
+        json!({ "comments": 2, "main_comments": 1, "replies": 1 }),
+    );
+    manifest_patch.insert("artifacts".to_string(), json!(artifacts));
+    store.update_manifest(run_id, manifest_patch).unwrap();
+
+    let list_cli = run_bin(&["list-runs"], &env).await;
+    assert_eq!(list_cli.status.code(), Some(0));
+    let list_cli_val: Value = serde_json::from_slice(&list_cli.stdout).unwrap();
+    assert_eq!(list_cli_val["runs"], json!([run_id]));
+
+    let analyze_cli = run_bin(&["analyze-run", run_id, "--strategy", "all"], &env).await;
+    assert_eq!(
+        analyze_cli.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&analyze_cli.stderr)
+    );
+    let analyze_val: Value = serde_json::from_slice(&analyze_cli.stdout).unwrap();
+    assert_eq!(analyze_val["status"], json!("completed"));
+    assert_eq!(analyze_val["run_id"], json!(run_id));
+    for w in analyze_val["warnings"].as_array().unwrap() {
+        let s = w.as_str().unwrap();
+        assert!(!s.contains("BILIBILI_COOKIE") && !s.contains("SESSDATA") && !s.contains("--cookie"));
+    }
+
+    let manifest_after = store.read_manifest(run_id).unwrap();
+    assert_eq!(manifest_after["schema_version"], json!(2));
+    assert_eq!(manifest_after["platform"], json!("douyin"));
+    assert_eq!(manifest_after["comment_encoding"], json!("douyin_v1"));
+
+    // 3. MCP subprocess: list_runs surfaces platform=douyin, rejects live Douyin crawl with INVALID_INPUT,
+    //    and succeeds on analyze_run against the persisted Douyin run.
+    let mut child = AsyncCommand::new(bin_path())
+        .arg("mcp")
+        .env_clear()
+        .envs(&env)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdin = child.stdin.take().unwrap();
+    let stdout = child.stdout.take().unwrap();
+    let mut lines = BufReader::new(stdout).lines();
+    let mut notes = Vec::new();
+
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "douyin-e2e", "version": "1.0" }
+            }
+        }),
+    )
+    .await;
+    let _init = recv_rpc_until_id(&mut lines, &json!(1), &mut notes).await;
+    send_rpc(
+        &mut stdin,
+        &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+    )
+    .await;
+
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": "list_runs", "arguments": {} }
+        }),
+    )
+    .await;
+    let mcp_list = recv_rpc_until_id(&mut lines, &json!(2), &mut notes).await;
+    assert_eq!(mcp_list["result"]["isError"], json!(false));
+    let items = mcp_list["result"]["structuredContent"]["result"]
+        .as_array()
+        .unwrap();
+    assert_eq!(items[0]["run_id"], json!(run_id));
+    assert_eq!(items[0]["platform"], json!("douyin"));
+
+    for (req_id, tool_name, url) in [
+        (3, "crawl_comments", "https://www.douyin.com/video/7401234567890123456"),
+        (4, "crawl_and_analyze", "https://v.douyin.com/shortMock123/"),
+    ] {
+        send_rpc(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "tools/call",
+                "params": {
+                    "name": tool_name,
+                    "arguments": { "url": url, "max_pages": 1 }
+                }
+            }),
+        )
+        .await;
+        let rej = recv_rpc_until_id(&mut lines, &json!(req_id), &mut notes).await;
+        assert_eq!(rej["result"]["isError"], json!(true));
+        let err_text = rej["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(err_text.contains("INVALID_INPUT"), "err={err_text}");
+        assert!(err_text.contains("不支持抖音交互式爬取"), "err={err_text}");
+        assert_eq!(store.list_runs(20), vec![run_id.to_string()]);
+    }
+
+    send_rpc(
+        &mut stdin,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "analyze_run",
+                "arguments": { "run_id": run_id, "strategy": "all" }
+            }
+        }),
+    )
+    .await;
+    let mcp_an = recv_rpc_until_id(&mut lines, &json!(5), &mut notes).await;
+    assert_eq!(mcp_an["result"]["isError"], json!(false));
+    assert_eq!(mcp_an["result"]["structuredContent"]["ok"], json!(true));
+    assert_eq!(mcp_an["result"]["structuredContent"]["status"], json!("completed"));
+    for w in mcp_an["result"]["structuredContent"]["warnings"].as_array().unwrap() {
+        let s = w.as_str().unwrap();
+        assert!(!s.contains("BILIBILI_COOKIE") && !s.contains("SESSDATA") && !s.contains("--cookie"));
+    }
+
+    drop(stdin);
+    let status = child.wait().await.unwrap();
+    assert_eq!(status.code(), Some(0));
 }

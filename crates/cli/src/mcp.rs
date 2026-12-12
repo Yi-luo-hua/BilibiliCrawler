@@ -828,9 +828,32 @@ async fn execute_tool_call<W: AsyncWrite + Unpin>(
                 let Ok(manifest) = store.read_manifest(&run_id) else {
                     continue;
                 };
+                let platform = manifest
+                    .get("platform")
+                    .and_then(Value::as_str)
+                    .or_else(|| {
+                        manifest
+                            .get("target")
+                            .and_then(|t| t.get("platform"))
+                            .and_then(Value::as_str)
+                    })
+                    .or_else(|| {
+                        manifest
+                            .get("comment_encoding")
+                            .and_then(Value::as_str)
+                            .and_then(|enc| {
+                                if enc == "douyin_v1" {
+                                    Some("douyin")
+                                } else {
+                                    None
+                                }
+                            })
+                    })
+                    .unwrap_or("bilibili");
                 runs.push(json!({
                     "run_id": run_id,
                     "kind": manifest.get("kind").and_then(Value::as_str).unwrap_or(""),
+                    "platform": platform,
                     "status": manifest.get("status").and_then(Value::as_str).unwrap_or(""),
                     "created_at": manifest.get("created_at").and_then(Value::as_str).unwrap_or(""),
                 }));
