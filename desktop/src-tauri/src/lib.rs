@@ -2,3 +2,4 @@
 //! for automated integration testing without requiring a live Tauri GUI window.
 
 pub mod backend;
+pub mod douyin;

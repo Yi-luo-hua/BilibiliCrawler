@@ -4,6 +4,7 @@ use base64::Engine;
 use bilibilicrawler_desktop::backend::{
     migrate_legacy_install_outputs, DesktopBackend, EventSink,
 };
+use bilibilicrawler_desktop::douyin::DouyinSessionCoordinator;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -17,7 +18,7 @@ struct TauriEventSink {
 
 impl EventSink for TauriEventSink {
     fn emit(&self, payload: Value) {
-        if let Err(err) = self.app.emit("sidecar-event", payload) {
+        if let Err(err) = self.app.emit_to("main", "sidecar-event", payload) {
             log::warn!("failed to emit sidecar-event: {err}");
         }
     }
@@ -26,10 +27,29 @@ impl EventSink for TauriEventSink {
 struct BackendState {
     runtime: Option<tokio::runtime::Runtime>,
     backend: Result<DesktopBackend, String>,
+    douyin: Arc<DouyinSessionCoordinator>,
 }
 
 impl BackendState {
     fn initialize(app: &AppHandle) -> Self {
+        let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink { app: app.clone() });
+        let profile_dir = match douyin_webview_profile_dir() {
+            Ok(dir) => dir,
+            Err(err) => {
+                log::warn!("failed to resolve douyin webview profile dir: {err}");
+                std::env::temp_dir()
+                    .join("com.local.bilibilicrawler")
+                    .join("webview2")
+                    .join("douyin")
+                    .join("default")
+            }
+        };
+        let douyin = Arc::new(DouyinSessionCoordinator::new(
+            app.clone(),
+            profile_dir,
+            Arc::clone(&sink),
+        ));
+
         let runtime = match tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .thread_name("bili-desktop-rt")
@@ -40,18 +60,23 @@ impl BackendState {
                 return Self {
                     runtime: None,
                     backend: Err(format!("无法启动异步运行时: {err}")),
+                    douyin,
                 };
             }
         };
 
-        let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink { app: app.clone() });
         let backend = DesktopBackend::new(sink, runtime.handle().clone())
             .map_err(|err| format!("初始化原生 Rust 后端引擎失败: {}", err.message));
 
         Self {
             runtime: Some(runtime),
             backend,
+            douyin,
         }
+    }
+
+    fn douyin_coordinator(&self) -> Arc<DouyinSessionCoordinator> {
+        Arc::clone(&self.douyin)
     }
 
     fn dispatch(&self, request: Value) -> Result<(), String> {
@@ -66,6 +91,7 @@ impl BackendState {
     }
 
     fn shutdown(&self) {
+        self.douyin.shutdown();
         if let Ok(backend) = &self.backend {
             backend.shutdown();
         }
@@ -158,20 +184,33 @@ fn default_ui_config() -> UiConfig {
     }
 }
 
+fn ensure_main_window(window: &tauri::WebviewWindow) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("unauthorized window".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
-fn read_ui_config() -> Result<UiConfig, String> {
+fn read_ui_config(window: tauri::WebviewWindow) -> Result<UiConfig, String> {
+    ensure_main_window(&window)?;
     read_ui_config_from_disk()
 }
 
 #[tauri::command]
-fn write_ui_config(config: UiConfig) -> Result<UiConfig, String> {
+fn write_ui_config(window: tauri::WebviewWindow, config: UiConfig) -> Result<UiConfig, String> {
+    ensure_main_window(&window)?;
     let config = normalize_ui_config(config);
     save_ui_config(&config)?;
     Ok(config)
 }
 
 #[tauri::command]
-fn set_background_from_path(source: String) -> Result<UiConfig, String> {
+fn set_background_from_path(
+    window: tauri::WebviewWindow,
+    source: String,
+) -> Result<UiConfig, String> {
+    ensure_main_window(&window)?;
     let source_path = PathBuf::from(source);
     if !source_path.is_file() {
         return Err("选择的背景图片不存在".to_string());
@@ -203,7 +242,8 @@ fn set_background_from_path(source: String) -> Result<UiConfig, String> {
 }
 
 #[tauri::command]
-fn clear_background() -> Result<UiConfig, String> {
+fn clear_background(window: tauri::WebviewWindow) -> Result<UiConfig, String> {
+    ensure_main_window(&window)?;
     let mut config = read_ui_config_from_disk()?;
     config.background_path.clear();
     config.background_version = None;
@@ -213,7 +253,11 @@ fn clear_background() -> Result<UiConfig, String> {
 }
 
 #[tauri::command]
-fn read_background_data_url(path: String) -> Result<String, String> {
+fn read_background_data_url(
+    window: tauri::WebviewWindow,
+    path: String,
+) -> Result<String, String> {
+    ensure_main_window(&window)?;
     let path = PathBuf::from(path);
     if !path.is_file() {
         return Err("背景图片文件不存在".to_string());
@@ -225,16 +269,23 @@ fn read_background_data_url(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn send_sidecar_request(state: State<BackendState>, request: Value) -> Result<(), String> {
+fn send_sidecar_request(
+    window: tauri::WebviewWindow,
+    state: State<BackendState>,
+    request: Value,
+) -> Result<(), String> {
+    ensure_main_window(&window)?;
     state.dispatch(request)
 }
 
 #[tauri::command]
 async fn rerender_word_cloud(
+    window: tauri::WebviewWindow,
     state: State<'_, BackendState>,
     word_cloud_theme: Option<String>,
     ui_theme: Option<String>,
 ) -> Result<Value, String> {
+    ensure_main_window(&window)?;
     let backend = state.backend_clone()?;
     let (disk_wc_theme, disk_ui_theme) = match read_ui_config_from_disk() {
         Ok(cfg) => (Some(cfg.word_cloud_theme), Some(cfg.theme)),
@@ -392,7 +443,8 @@ fn credentials_path() -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-fn read_llm_api_key() -> Result<String, String> {
+fn read_llm_api_key(window: tauri::WebviewWindow) -> Result<String, String> {
+    ensure_main_window(&window)?;
     let path = credentials_path()?;
     if !path.exists() {
         return Ok(String::new());
@@ -403,7 +455,8 @@ fn read_llm_api_key() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn write_llm_api_key(api_key: String) -> Result<(), String> {
+fn write_llm_api_key(window: tauri::WebviewWindow, api_key: String) -> Result<(), String> {
+    ensure_main_window(&window)?;
     let path = credentials_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|err| err.to_string())?;
@@ -484,6 +537,37 @@ fn user_data_dir() -> Result<PathBuf, String> {
     Ok(install_dir.join("user-data"))
 }
 
+fn douyin_webview_profile_dir_from(
+    is_debug: bool,
+    local_app_data: Option<&Path>,
+    user_data: Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    if !is_debug {
+        if let Some(base) = local_app_data.filter(|path| !path.as_os_str().is_empty()) {
+            return Ok(base
+                .join("com.local.bilibilicrawler")
+                .join("webview2")
+                .join("douyin")
+                .join("default"));
+        }
+    }
+    Ok(user_data?
+        .join("webview2")
+        .join("douyin")
+        .join("default"))
+}
+
+fn douyin_webview_profile_dir() -> Result<PathBuf, String> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    douyin_webview_profile_dir_from(
+        cfg!(debug_assertions),
+        local_app_data.as_deref(),
+        user_data_dir(),
+    )
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -500,6 +584,7 @@ fn main() {
             migrate_legacy_install_outputs(exe_dir.as_deref(), resource_dir.as_deref());
 
             let backend_state = BackendState::initialize(app.handle());
+            app.manage(backend_state.douyin_coordinator());
             app.manage(backend_state);
             Ok(())
         })
@@ -514,12 +599,29 @@ fn main() {
             read_llm_api_key,
             write_llm_api_key
         ])
-        .on_window_event(|window, event| {
-            if matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
-                if let Some(state) = window.try_state::<BackendState>() {
-                    state.shutdown();
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { .. } => match window.label() {
+                "main" => {
+                    if let Some(coordinator) = window.try_state::<Arc<DouyinSessionCoordinator>>() {
+                        coordinator.shutdown();
+                    }
+                    if let Some(state) = window.try_state::<BackendState>() {
+                        state.shutdown();
+                    }
+                }
+                "douyin-session" => {
+                    if let Some(coordinator) = window.try_state::<Arc<DouyinSessionCoordinator>>() {
+                        coordinator.handle_window_closed();
+                    }
+                }
+                _ => {}
+            },
+            tauri::WindowEvent::Destroyed if window.label() == "douyin-session" => {
+                if let Some(coordinator) = window.try_state::<Arc<DouyinSessionCoordinator>>() {
+                    coordinator.handle_window_closed();
                 }
             }
+            _ => {}
         })
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -676,5 +778,48 @@ mod tests {
                 "unexpected normalization for {input:?}"
             );
         }
+    }
+
+    #[test]
+    fn douyin_profile_dir_respects_debug_and_release_localappdata_rules() {
+        let local_app_data = PathBuf::from(r"C:\Users\Test\AppData\Local");
+        let user_data = PathBuf::from(r"E:\repo\.install-test\user-data");
+
+        let debug_dir = douyin_webview_profile_dir_from(
+            true,
+            Some(&local_app_data),
+            Ok(user_data.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            debug_dir,
+            user_data.join("webview2").join("douyin").join("default")
+        );
+
+        let release_dir = douyin_webview_profile_dir_from(
+            false,
+            Some(&local_app_data),
+            Ok(user_data.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            release_dir,
+            local_app_data
+                .join("com.local.bilibilicrawler")
+                .join("webview2")
+                .join("douyin")
+                .join("default")
+        );
+
+        let release_fallback = douyin_webview_profile_dir_from(
+            false,
+            Some(Path::new("")),
+            Ok(user_data.clone()),
+        )
+        .unwrap();
+        assert_eq!(
+            release_fallback,
+            user_data.join("webview2").join("douyin").join("default")
+        );
     }
 }
