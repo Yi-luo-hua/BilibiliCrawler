@@ -9,6 +9,7 @@ import type {
   ChartDatum,
   CustomAnalysisModule,
   CustomAnalysisModuleId,
+  Platform,
   ThemeMode,
   WordCloudTheme,
 } from "../types";
@@ -33,6 +34,7 @@ export const analysisChartOptions: Array<{ key: AnalysisChartKey; label: string;
 
 export const DEFAULT_ANALYSIS_CHART_KEYS = analysisChartOptions.map((item) => item.key);
 export const DYNAMICS_UNSUPPORTED_CHART_KEYS: AnalysisChartKey[] = ["time_trend", "level_distribution", "region_map", "deep_analysis"];
+export const DOUYIN_UNSUPPORTED_CHART_KEYS = ["level_distribution"] as const;
 export const DEFAULT_WORD_CLOUD_THEME: WordCloudTheme = "auto";
 
 export function normalizeWordCloudTheme(value: unknown): WordCloudTheme {
@@ -123,26 +125,69 @@ const grid = "#d7dee8";
 const panel = "#ffffff";
 const pale = "#e8eef7";
 
-export function getAutoAnalysisSource(hasComments: boolean, hasDynamics: boolean, latestSource?: AnalysisSource | null): AnalysisSource | null {
+export function canCombineAnalysisSources(
+  hasComments: boolean,
+  hasDynamics: boolean,
+  commentsPlatform: Platform = "bilibili",
+): boolean {
+  return hasComments && hasDynamics && commentsPlatform === "bilibili";
+}
+
+export function resolveAnalysisPlatform(
+  source: AnalysisSource | null,
+  commentsPlatform: Platform = "bilibili",
+): Platform {
+  return source === "comments" ? commentsPlatform : "bilibili";
+}
+
+export function getAutoAnalysisSource(
+  hasComments: boolean,
+  hasDynamics: boolean,
+  latestSource?: AnalysisSource | null,
+  commentsPlatform: Platform = "bilibili",
+): AnalysisSource | null {
+  const canCombine = canCombineAnalysisSources(hasComments, hasDynamics, commentsPlatform);
   if (latestSource === "comments" && hasComments) return "comments";
   if (latestSource === "dynamics" && hasDynamics) return "dynamics";
-  if (latestSource === "all" && (hasComments || hasDynamics)) return hasComments && hasDynamics ? "all" : hasComments ? "comments" : "dynamics";
-  if (hasComments && hasDynamics) return "all";
+  if (latestSource === "all" && (hasComments || hasDynamics)) {
+    if (canCombine) return "all";
+    return hasComments ? "comments" : "dynamics";
+  }
+  if (canCombine) return "all";
   if (hasComments) return "comments";
   if (hasDynamics) return "dynamics";
   return null;
 }
 
-export function analysisSourceLabel(source: AnalysisSource | null) {
-  if (source === "comments") return "评论数据";
+export function analysisSourceLabel(source: AnalysisSource | null, platform?: Platform) {
+  if (source === "comments") {
+    return platform ? `${platform === "douyin" ? "抖音" : "B 站"}评论数据` : "评论数据";
+  }
   if (source === "dynamics") return "动态数据";
   if (source === "all") return "评论 + 动态";
   return "等待爬取数据";
 }
 
-export function getAnalysisChartOptionsForSource(source: AnalysisSource | null) {
-  if (source !== "dynamics") return analysisChartOptions;
-  const unsupported = new Set(DYNAMICS_UNSUPPORTED_CHART_KEYS);
+export function getUnsupportedChartKeys(
+  source: AnalysisSource | null,
+  platform: Platform = "bilibili",
+): AnalysisChartKey[] {
+  const unsupported = new Set<AnalysisChartKey>();
+  if (source === "dynamics") {
+    for (const key of DYNAMICS_UNSUPPORTED_CHART_KEYS) unsupported.add(key);
+  }
+  if (platform === "douyin") {
+    for (const key of DOUYIN_UNSUPPORTED_CHART_KEYS) unsupported.add(key);
+  }
+  return Array.from(unsupported);
+}
+
+export function getAnalysisChartOptionsForSource(
+  source: AnalysisSource | null,
+  platform: Platform = "bilibili",
+) {
+  const unsupported = new Set(getUnsupportedChartKeys(source, platform));
+  if (!unsupported.size) return analysisChartOptions;
   return analysisChartOptions.filter((item) => !unsupported.has(item.key));
 }
 
@@ -223,8 +268,9 @@ export function normalizeAnalysisChartKeys(
   value: unknown,
   source?: AnalysisSource | null,
   customIds: readonly string[] = [],
+  platform: Platform = "bilibili",
 ): AnalysisModuleKey[] {
-  const builtin = getAnalysisChartOptionsForSource(source ?? null).map((item) => item.key);
+  const builtin = getAnalysisChartOptionsForSource(source ?? null, platform).map((item) => item.key);
   // Custom modules are never part of the default selection: falling back to
   // "everything" must not silently start spending tokens on them.
   if (!Array.isArray(value)) return [...builtin];
@@ -246,6 +292,7 @@ export function resultModuleKeys(result: AnalysisResult): AnalysisModuleKey[] {
     result.meta?.chart_keys,
     result.meta?.source,
     snapshot.map((item) => item.id),
+    result.meta?.platform ?? "bilibili",
   );
 }
 

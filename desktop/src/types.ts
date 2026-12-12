@@ -1,4 +1,13 @@
 export type Mode = "comments" | "dynamics" | "analysis" | "settings";
+export type Platform = "bilibili" | "douyin";
+export type PlatformSelection = "auto" | Platform;
+export type DouyinSessionStatus =
+  | "closed"
+  | "opening"
+  | "awaiting_login"
+  | "ready"
+  | "awaiting_verification"
+  | "error";
 export type ThemeMode = "light" | "dark";
 export type WordCloudTheme = "auto" | "light" | "dark";
 export type AnalysisSource = "comments" | "dynamics" | "all";
@@ -14,7 +23,10 @@ export type SidecarMethod =
   | "export.csv"
   | "analysis.start"
   | "analysis.latest"
-  | "analysis.export";
+  | "analysis.export"
+  | "douyin.session.open"
+  | "douyin.session.status"
+  | "douyin.session.close";
 export type AnalysisChartKey =
   | "sentiment_distribution"
   | "topic_ranking"
@@ -121,6 +133,7 @@ export interface AnalysisResult {
   report_markdown: string;
   meta: {
     source: AnalysisSource;
+    platform?: Platform;
     strategy: AnalysisStrategy;
     model: string;
     total_records: number;
@@ -147,36 +160,53 @@ export interface SidecarResponse {
   error?: string;
   logged_in?: boolean;
   task_running?: boolean;
+  douyin_logged_in?: boolean;
+  douyin_session_status?: DouyinSessionStatus;
+  status?: DouyinSessionStatus;
+  window_open?: boolean;
+  message?: string;
   path?: string;
   result?: AnalysisResult;
 }
 
-export interface SidecarBroadcastEvent {
+export interface DouyinSessionEvent {
   kind: "event";
-  event:
-    | "ready"
-    | "log"
-    | "progress"
-    | "analysis.progress"
-    | "analysis.result"
-    | "stats"
-    | "partial"
-    | "finished"
-    | "cancelled"
-    | "error"
-    | "qr"
-    | "login.success";
+  event: "douyin.session";
+  status: DouyinSessionStatus;
+  logged_in?: boolean;
+  window_open?: boolean;
   message?: string;
-  mode?: TaskMode;
-  status?: "running" | "stopping" | "idle";
-  percent?: number;
-  image?: string;
-  url?: string;
-  key?: string;
-  count?: number;
-  stats?: Stats;
-  result?: AnalysisResult;
-  cookies?: Record<string, string>;
 }
+
+export type SidecarBroadcastEvent =
+  | {
+      kind: "event";
+      event:
+        | "ready"
+        | "log"
+        | "progress"
+        | "analysis.progress"
+        | "analysis.result"
+        | "stats"
+        | "partial"
+        | "finished"
+        | "cancelled"
+        | "error"
+        | "qr"
+        | "login.success";
+      message?: string;
+      mode?: TaskMode;
+      status?: "running" | "stopping" | "idle";
+      percent?: number;
+      image?: string;
+      url?: string;
+      key?: string;
+      count?: number;
+      platform?: Platform;
+      stats?: Stats;
+      result?: AnalysisResult;
+      cookies?: Record<string, string>;
+    }
+  | DouyinSessionEvent;
 
 export type SidecarMessage = SidecarResponse | SidecarBroadcastEvent;

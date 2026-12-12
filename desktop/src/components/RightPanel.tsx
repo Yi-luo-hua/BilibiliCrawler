@@ -1,17 +1,47 @@
 import { useEffect, useRef } from "react";
-import { LucideIcon, Terminal, UserRoundCheck } from "lucide-react";
+import { LucideIcon, ShieldCheck, Terminal, UserRoundCheck } from "lucide-react";
+import type { DouyinSessionStatus } from "../types";
 
 interface Props {
   summary: string;
   running: boolean;
   loggedIn: boolean;
+  douyinLoggedIn?: boolean;
+  douyinSessionStatus?: DouyinSessionStatus;
   logs: string[];
   statCards: Array<{ icon: LucideIcon; label: string; value: string | number }>;
   progressPercent: number;
   progressStatus: string;
 }
 
-export function RightPanel({ summary, running, loggedIn, logs, statCards, progressPercent, progressStatus }: Props) {
+function formatDouyinState(loggedIn: boolean, status: DouyinSessionStatus): string {
+  switch (status) {
+    case "awaiting_verification":
+      return "等待验证";
+    case "opening":
+      return "窗口启动中";
+    case "awaiting_login":
+      return "待登录";
+    case "ready":
+      return loggedIn ? "登录态可用" : "窗口已就绪";
+    case "error":
+      return "会话异常";
+    case "closed":
+      return loggedIn ? "登录态可用" : "未登录";
+  }
+}
+
+export function RightPanel({
+  summary,
+  running,
+  loggedIn,
+  douyinLoggedIn = false,
+  douyinSessionStatus = "closed",
+  logs,
+  statCards,
+  progressPercent,
+  progressStatus
+}: Props) {
   const logRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight, behavior: "smooth" });
@@ -27,9 +57,15 @@ export function RightPanel({ summary, running, loggedIn, logs, statCards, progre
             <p>{running ? "后端引擎正在执行任务" : "可以启动新的爬取任务"}</p>
           </div>
         </div>
-        <div className="login-state">
-          <UserRoundCheck size={18} />
-          {loggedIn ? "登录态可用" : "未登录"}
+        <div className="login-state-group">
+          <div className="login-state">
+            <UserRoundCheck size={16} />
+            <span>B 站：{loggedIn ? "登录态可用" : "未登录"}</span>
+          </div>
+          <div className={douyinSessionStatus === "awaiting_verification" ? "login-state is-warning" : "login-state"}>
+            <ShieldCheck size={16} />
+            <span>抖音：{formatDouyinState(douyinLoggedIn, douyinSessionStatus)}</span>
+          </div>
         </div>
       </section>
       <section className="stats-grid">
