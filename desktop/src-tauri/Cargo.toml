@@ -1,6 +1,6 @@
 [package]
 name = "bilibilicrawler_desktop"
-version = "4.0.0"
+version = "4.1.0"
 description = "BilibiliCrawler desktop app"
 authors = ["BilibiliCrawler"]
 edition = "2021"

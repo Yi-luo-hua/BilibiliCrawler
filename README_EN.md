@@ -4,7 +4,7 @@
 
 # BilibiliCrawler
 
-**A Bilibili comment & dynamic post crawler with LLM sentiment & public opinion analysis for both users and AI Agents.**
+**A Bilibili & Douyin comment, Bilibili dynamic post crawler, and LLM sentiment & public opinion analysis tool for both users and AI Agents.**
 
 [![GitHub Downloads](https://img.shields.io/github/downloads/Yi-luo-hua/BilibiliCrawler/total)](https://github.com/Yi-luo-hua/BilibiliCrawler/releases)
 [![GitHub Repo stars](https://img.shields.io/github/stars/Yi-luo-hua/BilibiliCrawler?style=social)](https://github.com/Yi-luo-hua/BilibiliCrawler/stargazers)
@@ -47,7 +47,8 @@ If you encounter any bugs or have feature requests, feel free to open an Issue!
 ## ✨ Key Features
 
 - **Unified Pure-Rust Native Architecture**: The desktop app runs on **Tauri 2 + an in-process async Rust backend + React 19 + TypeScript + TailwindCSS**, completely eliminating the Python sidecar subprocess and PyInstaller runtime (zero Python, matplotlib, numpy, Pillow, or Tcl/Tk packaging bloat), alongside a single-binary native `bilibili-crawler` CLI and built-in MCP server.
-- **High-Throughput Pipelined Comment Crawling**: Full support for Bilibili videos (BV/AV), dynamic posts, and column articles with pipelined cursor pagination, bounded concurrent sub-reply workers, inline reply reuse, HTTP/2, and Windows native TLS (Schannel). Set `max_pages=0` to crawl the entire comment section without limits.
+- **High-Throughput Dual-Platform Comment Crawling**: Full support for Bilibili videos (BV/AV), dynamic posts, and column articles (pipelined cursor pagination, bounded sub-reply concurrency, inline reply reuse, HTTP/2 + Windows Schannel TLS, unlimited crawl with `max_pages=0`), plus Douyin desktop support (video/note links, `v.douyin.com` short links, share snippets, adaptive 400ms±20% jittered pacing, 2-worker sub-reply fetching, inline reuse, and live logs).
+- **Persistent Login Sessions Across Restarts**: Bilibili QR cookies are encrypted via Windows DPAPI and silently verified on startup; Douyin leverages an isolated persistent WebView2 profile with silent muted restoration and explicit one-click logout controls.
 - **Dynamic Posts & Following Feed**: Crawl dynamic posts from any user space via UID, or log in via Bilibili App QR code (zero-dependency SVG QR rendering) to fetch your personal following feed.
 - **Concurrent Batched LLM Sentiment & Opinion Analysis**: Integrates with OpenAI-compatible LLMs (custom Base URL, Model name, and API Key) using a shared HTTP/2 + native TLS client and bounded concurrent batch execution for faster sample aggregation and full-batch analysis, generating sentiment breakdowns, topic rankings, sociological/psychological perspectives, and custom prompt angles.
 - **Native GDI HiDPI Word Clouds & Visualizations**: Interactive sentiment donut charts, topic ranking bar charts, regional China/overseas heatmaps, timeline trends, user level distributions, and a native Windows GDI (`GetGlyphOutlineW` + integral-image pixel collision) HiDPI PNG word cloud renderer with `light` (SimHei / CARTO Prism 11), `dark` (DengXian / Dark Neon 10), and `auto` themes plus instant in-place re-render without re-running the LLM (with SVG fallback) and desktop PNG icons reduced by 97.8%.
@@ -62,9 +63,10 @@ BilibiliCrawler provides a native desktop GUI and a unified headless CLI / MCP s
 
 | Feature / Capability | Desktop GUI | CLI | MCP Server (AI Agent) |
 | :--- | :---: | :---: | :---: |
-| **Video / Dynamic / Article Comment Crawling** | ✅ (Full + Nested Replies) | ✅ | ✅ |
+| **Bilibili Video / Dynamic / Article Comments** | ✅ (Full + Nested Replies) | ✅ | ✅ |
+| **Douyin Video / Note Comments** | ✅ (Isolated WebView2 + Sub-Replies) | ⚠️ (Analyze persisted Douyin runs only) | ⚠️ (`analyze-run` on persisted runs only) |
 | **User Space & Following Feed Dynamics** | ✅ (Includes QR Code Login) | ❌ | ❌ |
-| **IP Location Parsing** | ✅ (Requires QR Login) | ✅ (Configure `BILIBILI_COOKIE`) | ✅ (Configure `BILIBILI_COOKIE`) |
+| **IP Location Parsing** | ✅ (Bilibili QR / Douyin Web Login) | ✅ (Bilibili `BILIBILI_COOKIE`) | ✅ (Bilibili `BILIBILI_COOKIE`) |
 | **LLM Sentiment Analysis** | ✅ (Concurrent Sample / Full) | ✅ | ✅ |
 | **Custom Analysis Angles (Prompt)** | ✅ | ✅ | ✅ |
 | **Interactive Visual Charts** | ✅ (Recharts + Maps) | ❌ | ❌ |
@@ -78,7 +80,7 @@ BilibiliCrawler provides a native desktop GUI and a unified headless CLI / MCP s
 
 ### Option 1: Desktop Application (Recommended for general users, No Python needed)
 
-1. Go to [GitHub Releases](https://github.com/Yi-luo-hua/BilibiliCrawler/releases) and download the latest Windows installer (e.g. `BilibiliCrawler-Setup-4.0.0-x64.exe`).
+1. Go to [GitHub Releases](https://github.com/Yi-luo-hua/BilibiliCrawler/releases) and download the latest Windows installer (e.g. `BilibiliCrawler-Setup-4.1.0-x64.exe`).
 2. Double-click to install and launch from the Start menu or desktop shortcut. **Powered by an in-process Rust backend—no Python, Node.js, or runtime libraries required**. Upgrading in place from legacy Python v3.x builds automatically cleans up obsolete `resources/backend` sidecar files while preserving historical user data.
 3. Interface Preview:
 
@@ -155,9 +157,9 @@ bilibili-crawler analyze-run "20260928-120000-video-BV1GJ411x7h7" `
 ## 🖥️ Desktop Guide
 
 ### 1. Comment Crawling
-- **Supported Targets**: Paste video URLs, BV/AV IDs, dynamic post URLs (`t.bilibili.com/...`), or article links (`cv...`).
-- **Controls**: Set max pages (`0` for unlimited complete crawl), sort order (Newest / Hottest), and toggle sub-comment (replies) extraction.
-- **IP Locations**: Click "QR Login" in the top-right corner to authenticate the session and fetch IP locations.
+- **Supported Targets**: Supports Bilibili (video URLs, BV/AV IDs, `t.bilibili.com/...` dynamic links, `cv...` article links) and Douyin (video/note/modal URLs, `v.douyin.com` short links, share snippets, or numeric aweme IDs).
+- **Controls**: Set max pages (`0` for unlimited complete crawl), sort order (Newest / Hottest on Bilibili; platform default on Douyin), and toggle sub-comment (replies) extraction.
+- **Sessions & Persistence**: Use the top login bar in the Comments workspace ("Bilibili QR Login" and dark-charcoal "Douyin Login") to bind sessions for IP locations and Douyin access. Sessions persist securely across restarts with silent startup validation and dedicated logout buttons.
 
 ### 2. Dynamic Posts Crawling
 - **User Space**: Enter target UP's UID or space URL.
@@ -184,7 +186,8 @@ Each crawl or analysis generates an isolated run directory containing `manifest.
 - Production fallback: `%LOCALAPPDATA%\BilibiliCrawler\analysis-runs\<run_id>\`
 
 ### Exported Fields
-- **Comment CSV**: `Comment ID`, `Root ID`, `Is Reply`, `Username`, `User Level`, `Content`, `Like Count`, `Reply Count`, `Time`, `IP Location`, `Parent ID`, `User ID`.  
+- **Bilibili Comment CSV**: `Comment ID`, `Root ID`, `Is Reply`, `Username`, `User Level`, `Content`, `Like Count`, `Reply Count`, `Time`, `IP Location`, `Parent ID`, `User ID`.  
+- **Douyin Comment CSV**: `Comment ID`, `Root ID`, `Is Reply`, `Username`, `Content`, `Like Count`, `Reply Count`, `Time`, `IP Location`, `Parent ID`, `User ID` *(Douyin does not provide user levels)*.  
   *(Cells beginning with `=`, `+`, `-`, or `@` are automatically prefixed with a single quote to prevent Excel formula injection).*
 - **Dynamics CSV**: `Dynamic ID`, `Username`, `Type`, `Content`, `Publish Time`, `Like Count`, `Comment Count`, `Forward Count`.
 
@@ -257,6 +260,12 @@ BilibiliCrawler/
 
 ## 📝 Release Highlights
 
+### 🚀 v4.1.0: Douyin Comment Support, Faster Crawling & Persistent Sessions
+- **Douyin Comment Crawling & Analysis**: Isolated WebView2 session with strict HTTPS allowlist supporting video/note links, `v.douyin.com` short links, and share snippets; exact 19-digit snowflake ID handling, sticker-only comment filtering, and platform-aware CSV/analysis output.
+- **Performance & UI Polish**: `DouyinRateLimiter` (`400ms` ±20% jitter with backoff retries), `Semaphore(2)` sub-reply workers, inline reply reuse, and a cleaner top login bar with dark-charcoal Douyin styling.
+- **Persistent Login & Logout**: Windows DPAPI encrypted Bilibili cookie persistence with silent startup verification, silent muted Douyin session restoration, and one-click logout cleanup.
+- See the [release notes](docs/RELEASE_NOTES_4.1.0.md) and [release record](docs/RELEASE_4.1.0.md) for details and verification.
+
 ### 🚀 v4.0.0: Unified Pure-Rust Architecture & Native GDI Word Clouds
 - **Zero-Python Desktop & Unified 5-Crate Workspace**: In-process async Rust backend replaces the PyInstaller Python sidecar and removes all legacy Python source, tests, and packaging; NSIS pre-install hooks safely clean legacy `resources/backend` residue on upgrade from v3.x while preserving the v3.2.0 unmigrated user-data guard.
 - **Native Windows GDI Word Clouds & In-Place Re-Render**: High-DPI PNG word cloud renderer (`GetGlyphOutlineW` + integral-image collision + `png 0.17`) supporting `light` / `dark` / `auto` themes in Settings and instant in-place re-render without re-running the LLM.
@@ -270,7 +279,7 @@ BilibiliCrawler/
 - **Desktop Layout**: The default window is now 1440 × 960. Login labels stay on one line and their icons retain their width.
 - See the [release notes](docs/RELEASE_NOTES_3.9.1.md) and [release record](docs/RELEASE_3.9.1.md) for changes and validation scope.
 
-👉 **[View Full Historical Changelog (v1.0.0 ~ v4.0.0) »](CHANGELOG.md)**
+👉 **[View Full Historical Changelog (v1.0.0 ~ v4.1.0) »](CHANGELOG.md)**
 
 ---
 
@@ -280,4 +289,4 @@ BilibiliCrawler/
 This project is open-sourced under the [MIT License](LICENSE).
 
 ### Disclaimer
-This project is for educational and research purposes only. Users must strictly comply with Bilibili's developer agreements, terms of service, and applicable laws and regulations.
+This project is for educational and research purposes only. Users must strictly comply with Bilibili's, Douyin's, and other target platforms' developer agreements, terms of service, and applicable laws and regulations.

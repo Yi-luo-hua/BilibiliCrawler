@@ -4,7 +4,7 @@
 
 # BilibiliCrawler
 
-**面向用户与 AI Agent 的 B 站评论 / 动态爬取与 LLM 舆论深度分析工具**
+**面向用户与 AI Agent 的 B 站 / 抖音评论、B 站动态爬取与 LLM 舆论深度分析工具**
 
 [![GitHub Downloads](https://img.shields.io/github/downloads/Yi-luo-hua/BilibiliCrawler/total)](https://github.com/Yi-luo-hua/BilibiliCrawler/releases)
 [![GitHub Repo stars](https://img.shields.io/github/stars/Yi-luo-hua/BilibiliCrawler?style=social)](https://github.com/Yi-luo-hua/BilibiliCrawler/stargazers)
@@ -47,7 +47,8 @@
 ## ✨ 核心特性
 
 - **统一纯 Rust 原生架构**：桌面客户端采用 **Tauri 2 + 进程内异步 Rust 后端 + React 19 + TypeScript + TailwindCSS**，彻底移除 Python sidecar 子进程与 PyInstaller 运行时（零 Python、matplotlib、numpy、Pillow、Tcl/Tk 打包负担），同时提供单文件原生 `bilibili-crawler` CLI 与内置 MCP Server。
-- **高吞吐并发评论抓取**：全面支持视频（BV/AV）、动态、专栏文章评论；采用流水线分页、受控并发楼中楼回复拉取与内联回复复用，全链路启用 HTTP/2 与系统原生 TLS（Windows Schannel），`max_pages=0` 可完整爬取全部评论。
+- **双平台评论高速抓取**：支持 B 站（视频 BV/AV、动态、专栏文章；流水线分页、受控并发楼中楼回复、内联回复复用与 HTTP/2 + Windows Schannel TLS，`max_pages=0` 完整爬完）与抖音（桌面端隔离 WebView2 会话支持视频/图文链接、`v.douyin.com` 短链与分享文案，400ms 自适应节流+随机抖动、双并发子回复、内联回复复用与实时进度日志）。
+- **跨重启登录态持久化**：B 站扫码 Cookie 通过 Windows DPAPI 加密落盘并在启动时静默校验，抖音借助独立 WebView2 Profile 后台静默恢复会话并静音隐藏，评论爬取页顶部支持随时退出登录并清理本地会话。
 - **动态与关注流爬取**：支持指定用户 UID 空间动态，或通过 App 扫码登录（零依赖 SVG 二维码渲染）抓取个人关注页动态流。
 - **并发分批 LLM 舆论洞察**：对接兼容 OpenAI 格式的大语言模型（支持自定义 Base URL、模型名与 Key），通过并发分批请求与统一 HTTP/2 连接池加速抽样聚合与全量分批分析，输出情绪占比、主题排行、社会学/心理学深度透视与自定义分析视角。
 - **原生 GDI 高清词云与可视化呈现**：情绪分布环形图、主题排行条形图、时间热度趋势、用户等级分布、全国/海外地域地图热力图；内置 Windows 原生 GDI（`GetGlyphOutlineW` + 积分图像素碰撞）高清 PNG 词云引擎，提供 `light`（SimHei + CARTO Prism 11 色）、`dark`（DengXian + Dark Neon 10 色）与 `auto` 跟随界面主题，支持切换风格后原地瞬间重绘而无需重新调用 LLM（无 PNG 时自动回落矢量 SVG）；桌面图标 PNG 资源压缩瘦身 97.8%。
@@ -62,9 +63,10 @@
 
 | 功能模块 | 桌面客户端 (GUI) | 命令行 (CLI) | MCP Server (AI Agent) |
 | :--- | :---: | :---: | :---: |
-| **视频 / 动态 / 专栏评论爬取** | ✅ (支持主评论+楼中楼) | ✅ | ✅ |
+| **B 站视频 / 动态 / 专栏评论爬取** | ✅ (支持主评论+楼中楼) | ✅ | ✅ |
+| **抖音视频 / 图文评论爬取** | ✅ (隔离 WebView2 + 主/子评论) | ⚠️ (仅支持分析已持久化的抖音任务) | ⚠️ (仅 `analyze-run` 分析已持久化任务) |
 | **用户空间动态 / 关注流动态** | ✅ (含 B 站扫码登录) | ❌ | ❌ |
-| **IP 属地解析** | ✅ (需扫码登录) | ✅ (配置 `BILIBILI_COOKIE`) | ✅ (配置 `BILIBILI_COOKIE`) |
+| **IP 属地解析** | ✅ (B 站扫码 / 抖音页面登录) | ✅ (B 站配置 `BILIBILI_COOKIE`) | ✅ (B 站配置 `BILIBILI_COOKIE`) |
 | **LLM 舆论分析** | ✅ (并发抽样 / 全量分批) | ✅ | ✅ |
 | **自定义分析视角 (Prompt)** | ✅ | ✅ | ✅ |
 | **交互式图表展示** | ✅ (Recharts + 地图) | ❌ | ❌ |
@@ -78,7 +80,7 @@
 
 ### 方式一：桌面客户端（推荐普通用户，免 Python 环境）
 
-1. 前往 [GitHub Releases](https://github.com/Yi-luo-hua/BilibiliCrawler/releases) 下载最新的 Windows 安装包（如 `BilibiliCrawler-Setup-4.0.0-x64.exe`）。
+1. 前往 [GitHub Releases](https://github.com/Yi-luo-hua/BilibiliCrawler/releases) 下载最新的 Windows 安装包（如 `BilibiliCrawler-Setup-4.1.0-x64.exe`）。
 2. 双击安装后直接从桌面或开始菜单启动即可，**纯 Rust 原生进程内后端，无需预装 Python、Node.js 或任何运行库**。从旧版 v3.x 覆盖升级时，安装器会自动安全清理遗留的旧 Python sidecar 文件并保护历史运行数据。
 3. 界面展示：
 
@@ -155,9 +157,9 @@ bilibili-crawler analyze-run "20260928-120000-video-BV1GJ411x7h7" `
 ## 🖥️ 桌面端功能指引
 
 ### 1. 评论爬取
-- **目标支持**：直接粘贴视频链接、BV/AV 号、动态链接（如 `t.bilibili.com/...`）或专栏文章链接（`cv...`）。
-- **参数控制**：可按需配置最大页数（`0` 为无限制爬完）、排序方式（最新/最热）及是否抓取楼中楼子评论。
-- **属地获取**：获取 IP 归属地需点击右上角「扫码登录」绑定当前会话。
+- **目标支持**：支持 B 站（视频链接、BV/AV 号、`t.bilibili.com/...` 动态链接、`cv...` 专栏链接）与抖音（视频/图文链接、`v.douyin.com` 短链、分享文案或纯数字作品 ID）。
+- **参数控制**：可按需配置最大页数（`0` 为无限制爬完）、排序方式（B 站支持最新/最热，抖音保持平台默认排序）及是否抓取楼中楼/子评论。
+- **登录与会话复用**：点击工作区顶部的「B 站扫码登录」或黑色「抖音登录」即可绑定会话以获取 IP 归属地与完整评论数据；登录后凭证将自动本地安全保存并在下次启动时静默恢复，右侧提供一键退出按钮。
 
 ### 2. 动态爬取
 - **空间动态**：输入目标 UP 主的 UID 或个人空间链接。
@@ -184,7 +186,8 @@ bilibili-crawler analyze-run "20260928-120000-video-BV1GJ411x7h7" `
 - 生产回落位置：`%LOCALAPPDATA%\BilibiliCrawler\analysis-runs\<run_id>\`
 
 ### 导出字段对照
-- **评论 CSV 字段**：`评论 ID`、`根评论 ID`、`是否为回复`、`用户名`、`用户等级`、`评论内容`、`点赞数`、`回复数`、`发布时间`、`IP 归属地`、`父评论 ID`、`用户 ID`。
+- **B 站评论 CSV 字段**：`评论 ID`、`根评论 ID`、`是否为回复`、`用户名`、`用户等级`、`评论内容`、`点赞数`、`回复数`、`发布时间`、`IP 归属地`、`父评论 ID`、`用户 ID`。
+- **抖音评论 CSV 字段**：`评论 ID`、`根评论 ID`、`是否为回复`、`用户名`、`评论内容`、`点赞数`、`回复数`、`发布时间`、`IP 归属地`、`父评论 ID`、`用户 ID`（抖音接口不含 B 站用户等级字段）。
   *(以 `=,+,-,@` 开头的文本会自动增加单引号前缀，避免 Excel 公式注入)*
 - **动态 CSV 字段**：`动态 ID`、`用户名`、`类型`、`内容`、`发布时间`、`点赞数`、`评论数`、`转发数`。
 
@@ -257,6 +260,12 @@ BilibiliCrawler/
 
 ## 📝 版本更新亮点
 
+### 🚀 v4.1.0：抖音评论适配、抓爬提速与登录态持久化
+- **抖音评论抓取与分析**：基于隔离 WebView2 会话与白名单控制支持抖音视频/图文链接、`v.douyin.com` 短链及分享文案，原生保留 19 位雪花 ID 精度并自动跳过纯表情/贴纸评论；分析报告与导出对不同平台字段做差异化兼容。
+- **爬取性能优化与界面整理**：引入 `DouyinRateLimiter`（400ms±20% 抖动与退避重试）、双并发子回复拉取与内联回复复用；将登录入口上移至评论爬取页顶部，抖音登录按钮焕新为炭黑配色。
+- **跨重启登录态复用**：B 站扫码 Cookie 采用 Windows DPAPI 加密持久化存储并在启动时静默校验；抖音借助独立 WebView2 Profile 后台静默恢复会话，支持一键退出清理。
+- 详细变更和构建验证见 [发布说明](docs/RELEASE_NOTES_4.1.0.md) 与 [发布记录](docs/RELEASE_4.1.0.md)。
+
 ### 🚀 v4.0.0：统一纯 Rust 架构与原生 GDI 词云
 - **零 Python 桌面端与统一 Workspace**：5-Crate 纯 Rust 工作区与进程内异步 Rust 后端彻底取代 PyInstaller Python sidecar，同步清理仓库历史 Python 实现与打包链路；安装器升级钩子自动安全清理旧版 `resources/backend` 残留并保护 v3.2.0 历史数据。
 - **原生 GDI 高清词云与双主题原地重绘**：基于 Windows GDI `GetGlyphOutlineW` + 积分图碰撞与 `png 0.17` 渲染 `light` / `dark` 双风格高清 PNG 词云，支持 `auto` / `light` / `dark` 独立配置与免重跑 LLM 的原地重绘。
@@ -270,7 +279,7 @@ BilibiliCrawler/
 - **桌面布局**：默认窗口调整为 1440 × 960，登录按钮文字保持单行，图标不再被挤压。
 - 详细变更和验证范围见 [发布说明](docs/RELEASE_NOTES_3.9.1.md) 与 [发布记录](docs/RELEASE_3.9.1.md)。
 
-👉 **[点击查阅完整历史更新日志 (v1.0.0 ~ v4.0.0) »](CHANGELOG.md)**
+👉 **[点击查阅完整历史更新日志 (v1.0.0 ~ v4.1.0) »](CHANGELOG.md)**
 
 ---
 
@@ -280,4 +289,4 @@ BilibiliCrawler/
 本项目采用 [MIT License](LICENSE) 开源。
 
 ### 免责声明
-本项目仅供学习和研究使用。请使用者严格遵守 B 站相关开发者协议、服务条款及相关法律法规。
+本项目仅供学习和研究使用。请使用者严格遵守 B 站、抖音等目标平台的相关开发者协议、服务条款及相关法律法规。
