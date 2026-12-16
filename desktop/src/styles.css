@@ -301,6 +301,27 @@ button {
   background: var(--glass-control-soft);
   color: var(--muted);
 }
+.douyin-session-button {
+  color: #ffffff;
+  background: #161823;
+  border-color: transparent;
+}
+:root[data-theme="dark"] .douyin-session-button:not(.ready):not(.warning):not(.error) {
+  background: #141722;
+  border-color: rgba(255, 255, 255, 0.18);
+}
+.douyin-session-button:not(:disabled):hover {
+  transform: translateY(-2px);
+  outline-color: rgba(22, 24, 35, 0.45);
+  outline-offset: 3px;
+  box-shadow: 0 12px 26px rgba(22, 24, 35, 0.24);
+}
+:root[data-theme="dark"] .douyin-session-button:not(:disabled):hover {
+  outline-color: rgba(255, 255, 255, 0.32);
+}
+.douyin-session-button:not(:disabled):not(.ready):not(.warning):not(.error):hover {
+  background: #26293a;
+}
 .comment-login-status.ready,
 .douyin-session-button.ready {
   color: #10794a;
@@ -310,18 +331,6 @@ button {
 :root[data-theme="dark"] .comment-login-status.ready,
 :root[data-theme="dark"] .douyin-session-button.ready {
   color: #5ce19e;
-}
-.douyin-session-button {
-  color: var(--text);
-  background: var(--glass-control);
-  border-color: var(--line);
-}
-.douyin-session-button:not(:disabled):hover {
-  transform: translateY(-2px);
-  outline-color: var(--hover-ring);
-  outline-offset: 3px;
-  box-shadow: var(--hover-shadow);
-  border-color: color-mix(in srgb, var(--primary) 42%, var(--line));
 }
 .douyin-session-button.warning {
   color: #92400e;
