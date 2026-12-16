@@ -1,9 +1,10 @@
-# BilibiliCrawler v4.1.0 本地发布与验证记录
+# BilibiliCrawler v4.1.0 发布与验证记录
 
 - **目标版本**：`4.1.0`
-- **发布分支**：`feat/douyin-adaptation`
-- **发布准备提交**：`09cee070845fc9ca4fb39d92182d325a71bd7814`（`09cee07`）
-- **状态**：**2026-12-16 本地打包与验证完成（尚未合并推送至 `main` / 打 tag / 发布 GitHub Release）**
+- **发布分支**：`main`（由 `feat/douyin-adaptation` 快进合并）
+- **实际构建与打标提交**：`09cee070845fc9ca4fb39d92182d325a71bd7814`（`09cee07`，后续仅追加文档记录提交，代码与安装包输入未再变更）
+- **Annotated Tag `v4.1.0`**：tag 对象 `40d787ddcb21b1bf876fc0c33fc253187215bd52`（`40d787dd`），指向 `09cee07`
+- **状态**：**2026-12-17 已公开发布至 GitHub Release**（发布时间 `2026-12-16T16:12:56Z` / Asia/Shanghai `2026-12-17 00:12:56`；发布说明见 [RELEASE_NOTES_4.1.0.md](RELEASE_NOTES_4.1.0.md)，下载见 [GitHub Release v4.1.0](https://github.com/Yi-luo-hua/BilibiliCrawler/releases/tag/v4.1.0)）
 
 ## 构建前与打包检查
 
@@ -45,7 +46,14 @@
 | `target\release\bundle\nsis\installer-payload-manifest.json` | 638 | Manifest `schema: 2`, `4.1.0` | `2f8fc216f6605fc151086c031e29db165987c81dea75fec74c0ff900b05512ed` |
 | `target\release\bilibilicrawler_desktop.exe` | 9,821,696 | File/Prod `4.1.0` | `0e81507bf675f0fdbd9b06eaee9d3a3cddeb1bbdbfa559762dddfc684ec6beaf` |
 
+## 公开发布与资产校验
+
+- **草稿上传与摘要核对**：在创建草稿 Release 后，逐一核对全部 5 个资产的字节数及 GitHub 返回的 `digest`（`sha256:...`），均与本地构建产物完全一致。
+- **公开与 `latest` 校验**：执行 `gh release edit v4.1.0 --draft=false --latest` 后，复核 `releases/tags/v4.1.0` 与 `repos/Yi-luo-hua/BilibiliCrawler/releases/latest`，确认返回 `tag_name = v4.1.0`、`draft = false`、`prerelease = false`、`asset_count = 5`，发布时间 `2026-12-16T16:12:56Z`（Asia/Shanghai `2026-12-17 00:12:56`）。
+- **公网反向下载校验**：通过 `gh release download v4.1.0` 将 5 个资产重新下载至临时目录计算字节数和 SHA-256，全部与下表本地构建产物逐一吻合（校验后清理临时目录）。
+
 ## 验证范围边界说明
 
+- `BilibiliCrawler-Setup-4.1.0-x64.exe` 与 `bilibili-crawler.exe` 均未进行代码签名。
 - 本机 Rust 工具链未安装 `rustfmt` 组件，未执行 `cargo fmt --all -- --check`。
-- 上述自动化校验与本地打包未在真实桌面 GUI 中重新执行交互式 NSIS 安装测试或外网直播/抖音账号实时爬取（抖音实时爬取此前已在开发自测阶段验证），待用户确认后再执行 `main` 合并、打 `v4.1.0` tag 与 GitHub Release 上传发布。
+- 上述自动化校验与本地打包未在真实桌面 GUI 中重新执行交互式 NSIS 安装测试或外网 B 站/抖音账号实时爬取（抖音实时爬取此前已在开发自测阶段验证）。

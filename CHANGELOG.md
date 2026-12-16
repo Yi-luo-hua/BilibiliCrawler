@@ -29,6 +29,8 @@
 - **评论爬取页顶部登录栏重构**：
   - 将原先拥挤在左侧导航栏底部的两个登录按钮迁移至「评论爬取」工作区顶部并排展示，同时移除冗余页面标题与说明副标题。
   - 将「抖音登录」按钮调整为炭黑主题配色（浅色 `#161823` / 深色 `#141722`），与 B 站粉色扫码按钮视觉协调，并保留就绪/警告/错误状态反馈样式。
+- 详细变更与构建验证见 [v4.1.0 发布说明](docs/RELEASE_NOTES_4.1.0.md) 和 [发布记录](docs/RELEASE_4.1.0.md)。
+- 已发布：标签 `v4.1.0` 指向 `09cee07`，[GitHub Release v4.1.0](https://github.com/Yi-luo-hua/BilibiliCrawler/releases/tag/v4.1.0) 于 `2026-12-16T16:12:56Z`（Asia/Shanghai `2026-12-17 00:12:56`）公开并设为最新正式版，包含 Windows x64 安装包、`bilibili-crawler.exe`、对应 `.sha256` 与 `installer-payload-manifest.json` 五个已通过 `digest` 与反向下载校验的资产。
 
 ---
 
