@@ -362,6 +362,7 @@ export function App() {
     status: DouyinSessionStatus,
     isLoggedIn?: boolean,
     message?: string,
+    silent = false,
   ) {
     const previousStatus = prevDouyinStatusRef.current;
     prevDouyinStatusRef.current = status;
@@ -381,7 +382,11 @@ export function App() {
     }
     setDouyinSessionMessage(message || "");
     if (status === "ready" && previousStatus !== "ready" && isLoggedIn) {
-      toast.success(message || "抖音登录态已就绪");
+      if (silent) {
+        pushLog("已自动恢复抖音登录态");
+      } else {
+        toast.success(message || "抖音登录态已就绪");
+      }
     } else if (status === "error" && previousStatus !== "error") {
       const errText = message || "抖音会话窗口出现错误";
       toast.error(errText);
@@ -512,13 +517,18 @@ export function App() {
         setShowQr(false);
         setQrImage("");
         setQrUrl("");
-        toast.success("扫码登录成功");
+        if (event.restored) {
+          pushLog("已自动恢复 B 站登录态");
+        } else {
+          toast.success("扫码登录成功");
+        }
         break;
       case "douyin.session":
         applyDouyinSessionState(
           event.status,
           event.logged_in,
           event.message,
+          event.window_open === false,
         );
         break;
     }
@@ -765,6 +775,47 @@ export function App() {
     }
   }
 
+  async function logoutBilibili() {
+    if (!isTauri()) {
+      setLoggedIn(false);
+      return;
+    }
+    try {
+      await sendSidecar("session.logout");
+      setLoggedIn(false);
+      toast.info("已退出 B 站登录");
+    } catch (error) {
+      const message = `退出 B 站登录失败：${error instanceof Error ? error.message : String(error)}`;
+      toast.error(message);
+      pushLog(message);
+    }
+  }
+
+  async function logoutDouyin() {
+    if (!isTauri()) {
+      applyDouyinSessionState("closed", false, "已退出抖音登录", true);
+      return;
+    }
+    try {
+      const response = await sendSidecarWithTimeout(
+        "douyin.session.logout",
+        {},
+        15_000,
+      );
+      applyDouyinSessionState(
+        response.douyin_session_status ?? response.status ?? "closed",
+        false,
+        response.message ?? "已退出抖音登录",
+        true,
+      );
+      toast.info("已退出抖音登录");
+    } catch (error) {
+      const message = `退出抖音登录失败：${error instanceof Error ? error.message : String(error)}`;
+      toast.error(message);
+      pushLog(message);
+    }
+  }
+
   const statCards = useMemo(() => {
     if (mode === "comments") {
       return [
@@ -861,6 +912,7 @@ export function App() {
           ) : (
             <TaskWorkspace
               mode={mode}
+              running={running}
               forms={forms}
               setForms={setForms}
               config={config}
@@ -871,7 +923,9 @@ export function App() {
               douyinSessionStatus={douyinSessionStatus}
               douyinSessionMessage={douyinSessionMessage}
               onQrLogin={openQrLogin}
+              onBilibiliLogout={logoutBilibili}
               onOpenDouyinSession={openDouyinSession}
+              onDouyinLogout={logoutDouyin}
               onLog={pushLog}
             />
           )}

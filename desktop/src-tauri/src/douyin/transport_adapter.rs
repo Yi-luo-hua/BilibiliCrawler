@@ -29,6 +29,14 @@ impl DouyinSessionController for DouyinSessionCoordinator {
     fn close_session<'a>(&'a self) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(DouyinSessionCoordinator::close_session(self))
     }
+
+    fn restore_session_silently<'a>(&'a self) -> BoxFuture<'a, Option<DouyinSessionSnapshot>> {
+        Box::pin(DouyinSessionCoordinator::restore_session_silently(self))
+    }
+
+    fn logout_session<'a>(&'a self) -> BoxFuture<'a, Result<DouyinSessionSnapshot, String>> {
+        Box::pin(DouyinSessionCoordinator::logout_session(self))
+    }
 }
 
 /// [`DouyinTransport`] backed by an isolated same-origin WebView2 session.
@@ -70,11 +78,10 @@ impl DouyinWebviewTransport {
         {
             Ok(pair) => pair,
             Err(DouyinBridgeError::WindowClosed) if !cancel.is_cancelled() => {
-                // Reopen (or focus) WebView2 so a persisted session cookie can warm cleanly
-                // or the user can complete login/verification right away.
+                // Reopen silently when persisted cookies are valid, or interactively if login/verification is required.
                 let snapshot = self
                     .coordinator
-                    .open_session()
+                    .ensure_session_for_crawl()
                     .await
                     .map_err(|err| DouyinFetchError::Network(format!("无法打开抖音会话窗口: {err}")))?;
                 match snapshot.status {

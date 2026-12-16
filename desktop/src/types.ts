@@ -15,6 +15,7 @@ export type AnalysisStrategy = "sample" | "full";
 export type TaskMode = Exclude<Mode, "settings">;
 export type SidecarMethod =
   | "session.status"
+  | "session.logout"
   | "comments.start"
   | "dynamics.start"
   | "task.stop"
@@ -26,7 +27,8 @@ export type SidecarMethod =
   | "analysis.export"
   | "douyin.session.open"
   | "douyin.session.status"
-  | "douyin.session.close";
+  | "douyin.session.close"
+  | "douyin.session.logout";
 export type AnalysisChartKey =
   | "sentiment_distribution"
   | "topic_ranking"
@@ -206,6 +208,7 @@ export type SidecarBroadcastEvent =
       stats?: Stats;
       result?: AnalysisResult;
       cookies?: Record<string, string>;
+      restored?: boolean;
     }
   | DouyinSessionEvent;
 

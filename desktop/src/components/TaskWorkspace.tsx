@@ -1,6 +1,6 @@
 import { CSSProperties, Dispatch, SetStateAction } from "react";
 import clsx from "clsx";
-import { AlertTriangle, Globe, ImagePlus, KeyRound, RotateCcw, ShieldCheck, UserRoundCheck } from "lucide-react";
+import { AlertTriangle, Globe, ImagePlus, KeyRound, LogOut, RotateCcw, ShieldCheck, UserRoundCheck } from "lucide-react";
 import { toast } from "sonner";
 import { detectCommentPlatform, platformLabel, resolveEffectivePlatform } from "../lib/platform";
 import { chooseBackground, clearBackground, readBackgroundDataUrl, setBackgroundFromPath } from "../lib/tauri";
@@ -9,6 +9,7 @@ import type { FormsState } from "../App";
 
 interface Props {
   mode: Mode;
+  running: boolean;
   forms: FormsState;
   setForms: Dispatch<SetStateAction<FormsState>>;
   config: UIConfig;
@@ -19,7 +20,9 @@ interface Props {
   douyinSessionStatus: DouyinSessionStatus;
   douyinSessionMessage: string;
   onQrLogin: () => void;
+  onBilibiliLogout: () => void;
   onOpenDouyinSession: () => void;
+  onDouyinLogout: () => void;
   onLog: (message: string) => void;
 }
 
@@ -44,6 +47,7 @@ function douyinLoginButtonLabel(loggedIn: boolean, status: DouyinSessionStatus):
 
 export function TaskWorkspace({
   mode,
+  running,
   forms,
   setForms,
   config,
@@ -54,7 +58,9 @@ export function TaskWorkspace({
   douyinSessionStatus,
   douyinSessionMessage,
   onQrLogin,
+  onBilibiliLogout,
   onOpenDouyinSession,
+  onDouyinLogout,
   onLog
 }: Props) {
   const patch = (data: Partial<FormsState>) => setForms((prev) => ({ ...prev, ...data }));
@@ -205,6 +211,37 @@ export function TaskWorkspace({
     detectedPlatform !== null &&
     detectedPlatform !== forms.commentPlatform;
 
+  const isDouyinReady =
+    (douyinLoggedIn || douyinSessionStatus === "ready") &&
+    douyinSessionStatus !== "awaiting_verification" &&
+    douyinSessionStatus !== "error";
+
+  const douyinButton = (
+    <button
+      type="button"
+      className={clsx(
+        "douyin-session-button comment-login-button",
+        douyinSessionStatus === "awaiting_verification" && "warning",
+        douyinSessionStatus === "error" && "error",
+        isDouyinReady && "ready"
+      )}
+      disabled={douyinSessionStatus === "opening"}
+      title={
+        douyinLoggedIn || douyinSessionStatus === "ready"
+          ? "点击打开或聚焦抖音网页会话窗口"
+          : "打开抖音网页登录窗口"
+      }
+      onClick={onOpenDouyinSession}
+    >
+      {douyinLoggedIn || douyinSessionStatus === "ready" || douyinSessionStatus === "awaiting_verification" ? (
+        <ShieldCheck size={17} />
+      ) : (
+        <Globe size={17} />
+      )}
+      <span>{douyinLoginButtonLabel(douyinLoggedIn, douyinSessionStatus)}</span>
+    </button>
+  );
+
   return (
     <section className="workspace">
       <div className="comment-login-bar">
@@ -214,37 +251,40 @@ export function TaskWorkspace({
             <span>B 站扫码登录</span>
           </button>
         ) : (
-          <div className="comment-login-status ready" role="status">
-            <UserRoundCheck size={17} />
-            <span>B 站已登录</span>
+          <div className="comment-login-group">
+            <div className="comment-login-status ready" role="status">
+              <UserRoundCheck size={17} />
+              <span>B 站已登录</span>
+            </div>
+            <button
+              type="button"
+              className="comment-logout-button"
+              disabled={running}
+              title="退出 B 站登录（清除本地登录态）"
+              aria-label="退出 B 站登录"
+              onClick={onBilibiliLogout}
+            >
+              <LogOut size={15} />
+            </button>
           </div>
         )}
-        <button
-          type="button"
-          className={clsx(
-            "douyin-session-button comment-login-button",
-            douyinSessionStatus === "awaiting_verification" && "warning",
-            douyinSessionStatus === "error" && "error",
-            (douyinLoggedIn || douyinSessionStatus === "ready") &&
-              douyinSessionStatus !== "awaiting_verification" &&
-              douyinSessionStatus !== "error" &&
-              "ready"
-          )}
-          disabled={douyinSessionStatus === "opening"}
-          title={
-            douyinLoggedIn || douyinSessionStatus === "ready"
-              ? "点击打开或聚焦抖音网页会话窗口"
-              : "打开抖音网页登录窗口"
-          }
-          onClick={onOpenDouyinSession}
-        >
-          {douyinLoggedIn || douyinSessionStatus === "ready" || douyinSessionStatus === "awaiting_verification" ? (
-            <ShieldCheck size={17} />
-          ) : (
-            <Globe size={17} />
-          )}
-          <span>{douyinLoginButtonLabel(douyinLoggedIn, douyinSessionStatus)}</span>
-        </button>
+        {isDouyinReady ? (
+          <div className="comment-login-group">
+            {douyinButton}
+            <button
+              type="button"
+              className="comment-logout-button"
+              disabled={running}
+              title="退出抖音登录（清除本地会话）"
+              aria-label="退出抖音登录"
+              onClick={onDouyinLogout}
+            >
+              <LogOut size={15} />
+            </button>
+          </div>
+        ) : (
+          douyinButton
+        )}
       </div>
       {douyinSessionStatus === "awaiting_verification" ? (
         <div className="session-alert-banner" role="status">

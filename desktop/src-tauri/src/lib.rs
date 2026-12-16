@@ -3,3 +3,4 @@
 
 pub mod backend;
 pub mod douyin;
+pub mod session_store;

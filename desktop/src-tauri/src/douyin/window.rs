@@ -92,6 +92,37 @@ pub fn has_douyin_auth_cookie(win: &WebviewWindow) -> bool {
     })
 }
 
+/// Return `true` when the isolated WebView2 profile has persisted cookies and has not been logged out.
+pub fn has_persisted_profile(profile_dir: &Path) -> bool {
+    if profile_dir.join(".logged_out").is_file() {
+        return false;
+    }
+    let eb_default = profile_dir.join("EBWebView").join("Default");
+    eb_default.join("Network").join("Cookies").is_file() || eb_default.join("Cookies").is_file()
+}
+
+/// Record an explicit logout or expired session marker so startup avoids silently restoring stale cookies.
+pub fn mark_profile_logged_out(profile_dir: &Path) {
+    if fs::create_dir_all(profile_dir).is_ok() {
+        let _ = fs::write(profile_dir.join(".logged_out"), b"1");
+    }
+}
+
+/// Clear the logged-out marker when the user intentionally opens the Douyin session window.
+pub fn clear_profile_logged_out(profile_dir: &Path) {
+    let _ = fs::remove_file(profile_dir.join(".logged_out"));
+}
+
+/// Synchronize background media mute/pause state inside the `"douyin-session"` page.
+pub fn sync_window_media_mute(win: &WebviewWindow, hidden: bool) {
+    let script = if hidden {
+        r#"(function(){try{window.__bc_hidden=true;document.querySelectorAll("video,audio").forEach(function(m){try{m.muted=true;m.pause();}catch(e){}});}catch(e){}})();"#
+    } else {
+        r#"(function(){try{window.__bc_hidden=false;}catch(e){}})();"#
+    };
+    let _ = win.eval(script);
+}
+
 /// Create the `"douyin-session"` WebView2 window with an isolated `data_directory` and strict navigation locks.
 ///
 /// Must be called from a blocking worker thread rather than inside a synchronous Tauri UI command
@@ -99,6 +130,7 @@ pub fn has_douyin_auth_cookie(win: &WebviewWindow) -> bool {
 pub fn create_douyin_window<F>(
     app: &AppHandle,
     profile_dir: &Path,
+    visible: bool,
     on_page_load: F,
 ) -> Result<WebviewWindow, String>
 where
@@ -108,6 +140,22 @@ where
         .map_err(|err| format!("创建抖音 WebView2 配置目录失败: {err}"))?;
     let initial_url =
         Url::parse(DOUYIN_HOME_URL).map_err(|err| format!("无效抖音入口地址: {err}"))?;
+    let init_script = format!(
+        r#"(function(){{
+  try {{
+    window.__bc_hidden = {hidden_init};
+    document.addEventListener("play", function(ev) {{
+      if (window.__bc_hidden) {{
+        var target = ev && ev.target;
+        if (target && typeof target.pause === "function") {{
+          try {{ target.muted = true; target.pause(); }} catch (e) {{}}
+        }}
+      }}
+    }}, true);
+  }} catch (e) {{}}
+}})();"#,
+        hidden_init = if visible { "false" } else { "true" }
+    );
 
     WebviewWindowBuilder::new(
         app,
@@ -117,7 +165,9 @@ where
     .title("抖音网页登录")
     .inner_size(1120.0, 760.0)
     .min_inner_size(760.0, 560.0)
+    .visible(visible)
     .data_directory(profile_dir.to_path_buf())
+    .initialization_script(&init_script)
     .on_navigation(is_allowed_douyin_nav_url)
     .on_new_window(|_url, _features| NewWindowResponse::Deny)
     .on_download(|_webview, _event| false)

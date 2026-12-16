@@ -2583,3 +2583,236 @@ async fn douyin_headless_rpc_session_crawl_partial_csv_analysis_and_mixed_guard(
         assert_eq!(calls[2].user_levels[0], Value::Null);
     }
 }
+
+#[tokio::test]
+async fn bilibili_session_persists_restores_expires_preserves_on_error_and_logs_out() {
+    #[derive(Clone, Copy)]
+    enum NavMode {
+        Valid,
+        Expired,
+        ServerError,
+    }
+
+    let mode = Arc::new(Mutex::new(NavMode::Valid));
+    let mode_srv = Arc::clone(&mode);
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let _server = tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mode_req = *mode_srv.lock().unwrap();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                let (status, body) = match mode_req {
+                    NavMode::Valid => (
+                        "200 OK",
+                        json!({"code": 0, "data": {"isLogin": true}}).to_string(),
+                    ),
+                    NavMode::Expired => (
+                        "200 OK",
+                        json!({"code": -101, "data": {"isLogin": false}}).to_string(),
+                    ),
+                    NavMode::ServerError => (
+                        "500 Internal Server Error",
+                        json!({"code": -500}).to_string(),
+                    ),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let dir = TempDir::new().unwrap();
+    let session_path = dir.path().join("session").join("bilibili.bin");
+    let make_api = || {
+        let cfg = ClientConfig {
+            delay_min: Duration::ZERO,
+            delay_default: Duration::ZERO,
+            delay_max: Duration::ZERO,
+            endpoints: ApiEndpoints {
+                nav_api_url: format!("{base}/nav"),
+                ..ApiEndpoints::default()
+            },
+            ..ClientConfig::default()
+        };
+        BilibiliApi::with_config(cfg, None).unwrap()
+    };
+
+    // 1. QR login persists encrypted cookie on disk without storing raw token plaintext.
+    let sink1 = RecordingSink::new();
+    let mut cookies = BTreeMap::new();
+    cookies.insert("SESSDATA".to_string(), "persist_secret_sess_777".to_string());
+    cookies.insert("bili_jct".to_string(), "persist_jct_888".to_string());
+    let qr_backend = StubQrBackend::new(
+        Some((
+            "https://passport.bilibili.com/h5-app/passport/login/scan?qrcode_key=p1".to_string(),
+            "p1".to_string(),
+        )),
+        vec![(0, Some(cookies))],
+    );
+
+    let backend1 = DesktopBackend::builder(
+        Arc::clone(&sink1) as Arc<dyn EventSink>,
+        tokio::runtime::Handle::current(),
+    )
+    .api(make_api())
+    .store(RunStore::new(Some(dir.path().join("r1"))).unwrap())
+    .qr_backend(qr_backend)
+    .qr_poll_interval(Duration::from_millis(10))
+    .bilibili_session_path(session_path.clone())
+    .emit_ready_on_first_request(false)
+    .build()
+    .unwrap();
+
+    backend1
+        .dispatch(json!({"id": "qr", "method": "qr.login.start", "params": {}}))
+        .unwrap();
+    assert_eq!(sink1.wait_response("qr").await["ok"], true);
+    let _ = sink1.wait_event(0, "login.success").await;
+    assert!(session_path.is_file());
+
+    #[cfg(windows)]
+    {
+        let raw_file = fs::read_to_string(&session_path).unwrap();
+        assert!(!raw_file.contains("persist_secret_sess_777"));
+    }
+
+    // 2. Restarted backend verifies valid persisted cookie and restores logged_in state quietly,
+    //    plus verifies `session.logout` and `douyin.session.logout` clear sessions cleanly.
+    let sink2 = RecordingSink::new();
+    let douyin_stub = StubDouyinSession::new();
+    let backend2 = DesktopBackend::builder(
+        Arc::clone(&sink2) as Arc<dyn EventSink>,
+        tokio::runtime::Handle::current(),
+    )
+    .api(make_api())
+    .store(RunStore::new(Some(dir.path().join("r2"))).unwrap())
+    .douyin_session(Arc::clone(&douyin_stub) as Arc<dyn DouyinSessionController>)
+    .bilibili_session_path(session_path.clone())
+    .emit_ready_on_first_request(false)
+    .build()
+    .unwrap();
+
+    backend2
+        .dispatch(json!({"id": "st2", "method": "session.status", "params": {}}))
+        .unwrap();
+    assert_eq!(sink2.wait_response("st2").await["ok"], true);
+    let restored_evt = sink2.wait_event(0, "login.success").await;
+    assert_eq!(restored_evt["restored"], json!(true));
+    assert!(backend2.is_logged_in());
+    assert!(backend2
+        .api()
+        .get_cookie()
+        .unwrap_or_default()
+        .contains("SESSDATA=persist_secret_sess_777"));
+
+    backend2
+        .dispatch(json!({"id": "dy-open", "method": "douyin.session.open", "params": {}}))
+        .unwrap();
+    assert_eq!(sink2.wait_response("dy-open").await["logged_in"], true);
+
+    backend2
+        .dispatch(json!({"id": "dy-out", "method": "douyin.session.logout", "params": {}}))
+        .unwrap();
+    let dy_out = sink2.wait_response("dy-out").await;
+    assert_eq!(dy_out["ok"], true);
+    assert_eq!(dy_out["logged_in"], false);
+    assert_eq!(dy_out["status"], "closed");
+    assert_eq!(douyin_stub.close_calls.load(Ordering::SeqCst), 1);
+
+    backend2
+        .dispatch(json!({"id": "bili-out", "method": "session.logout", "params": {}}))
+        .unwrap();
+    let bili_out = sink2.wait_response("bili-out").await;
+    assert_eq!(bili_out["ok"], true);
+    assert_eq!(bili_out["logged_in"], false);
+    assert!(!backend2.is_logged_in());
+    assert!(backend2.api().get_cookie().is_none());
+    assert!(!session_path.exists());
+
+    // 3. Re-seed cookie, simulate Expired (-101) -> stays logged out and deletes file.
+    bilibilicrawler_desktop::session_store::save_bilibili_cookie(
+        &session_path,
+        "SESSDATA=expired_token_000",
+    )
+    .unwrap();
+    *mode.lock().unwrap() = NavMode::Expired;
+    let sink3 = RecordingSink::new();
+    let backend3 = DesktopBackend::builder(
+        Arc::clone(&sink3) as Arc<dyn EventSink>,
+        tokio::runtime::Handle::current(),
+    )
+    .api(make_api())
+    .store(RunStore::new(Some(dir.path().join("r3"))).unwrap())
+    .bilibili_session_path(session_path.clone())
+    .emit_ready_on_first_request(false)
+    .build()
+    .unwrap();
+
+    backend3
+        .dispatch(json!({"id": "st3", "method": "session.status", "params": {}}))
+        .unwrap();
+    assert_eq!(sink3.wait_response("st3").await["ok"], true);
+    let exp_log = sink3
+        .wait_for(0, "expired session log", |v| {
+            v.get("event").and_then(Value::as_str) == Some("log")
+                && v.get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.contains("已过期"))
+        })
+        .await;
+    assert!(!exp_log["message"]
+        .as_str()
+        .unwrap()
+        .contains("expired_token_000"));
+    assert!(!backend3.is_logged_in());
+    assert!(!session_path.exists());
+
+    // 4. Re-seed cookie, simulate Indeterminate (HTTP 500) -> stays logged out and preserves file.
+    bilibilicrawler_desktop::session_store::save_bilibili_cookie(
+        &session_path,
+        "SESSDATA=network_kept_token_111",
+    )
+    .unwrap();
+    *mode.lock().unwrap() = NavMode::ServerError;
+    let sink4 = RecordingSink::new();
+    let backend4 = DesktopBackend::builder(
+        Arc::clone(&sink4) as Arc<dyn EventSink>,
+        tokio::runtime::Handle::current(),
+    )
+    .api(make_api())
+    .store(RunStore::new(Some(dir.path().join("r4"))).unwrap())
+    .bilibili_session_path(session_path.clone())
+    .emit_ready_on_first_request(false)
+    .build()
+    .unwrap();
+
+    backend4
+        .dispatch(json!({"id": "st4", "method": "session.status", "params": {}}))
+        .unwrap();
+    assert_eq!(sink4.wait_response("st4").await["ok"], true);
+    let net_log = sink4
+        .wait_for(0, "indeterminate log", |v| {
+            v.get("event").and_then(Value::as_str) == Some("log")
+                && v.get("message")
+                    .and_then(Value::as_str)
+                    .is_some_and(|m| m.contains("已保留本地会话"))
+        })
+        .await;
+    assert!(!net_log["message"]
+        .as_str()
+        .unwrap()
+        .contains("network_kept_token_111"));
+    assert!(!backend4.is_logged_in());
+    assert!(session_path.is_file());
+}

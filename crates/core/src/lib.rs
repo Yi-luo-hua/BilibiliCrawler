@@ -23,7 +23,8 @@ pub mod run_store;
 // Ergonomic crate-root re-exports for downstream workspace crates.
 pub use api::{
     derive_wbi_mixin_key, extract_login_cookies, render_qrcode_data_url, render_qrcode_svg,
-    sign_wbi_params, sign_wbi_params_with_ts, AdaptiveRateLimiter, BilibiliApi, MIXIN_KEY_ENC_TAB,
+    sign_wbi_params, sign_wbi_params_with_ts, AdaptiveRateLimiter, BilibiliApi, BilibiliLoginCheck,
+    MIXIN_KEY_ENC_TAB,
 };
 pub use comment_codec::{
     deserialize_comments_for_encoding, parse_exact_i64_id, serialize_comments_for_encoding,

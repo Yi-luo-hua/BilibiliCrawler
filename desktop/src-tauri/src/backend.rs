@@ -3,9 +3,10 @@
 //! Preserves 100% parity with the Tauri `"sidecar-event"` protocol (`desktop/src/types.ts`):
 //! - Responses: `{ "kind": "response", "id": ..., "ok": true|false, ... }`
 //! - Broadcast events: `{ "kind": "event", "event": ..., ... }`
-//! - All 10 RPC methods: `session.status`, `comments.start`, `dynamics.start`, `task.stop`,
-//!   `qr.login.start`, `qr.login.cancel`, `export.csv`, `analysis.start`, `analysis.latest`,
-//!   `analysis.export`.
+//! - RPC methods: `session.status`, `session.logout`, `comments.start`, `dynamics.start`,
+//!   `task.stop`, `qr.login.start`, `qr.login.cancel`, `export.csv`, `analysis.start`,
+//!   `analysis.latest`, `analysis.export`, `douyin.session.open`, `douyin.session.status`,
+//!   `douyin.session.close`, `douyin.session.logout`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -31,8 +32,8 @@ use bilibili_crawler_core::paths::{
 use bilibili_crawler_core::platform::{parse_crawl_target, Platform};
 use bilibili_crawler_core::run_store::{atomic_write_bytes, new_run_id, ASSETS_DIR};
 use bilibili_crawler_core::{
-    register_secret, render_qrcode_data_url, scrub, BilibiliApi, CallerPolicy, Comment,
-    CommentExportProfile, CommentStats, CrawlError, CsvExporter, Dynamic, DynamicCrawler,
+    register_secret, render_qrcode_data_url, scrub, BilibiliApi, BilibiliLoginCheck, CallerPolicy,
+    Comment, CommentExportProfile, CommentStats, CrawlError, CsvExporter, Dynamic, DynamicCrawler,
     EventKind, LlmCredentials, RunStatus, RunStore, ServiceError, TaskEvent,
 };
 use bilibili_crawler_service::{
@@ -45,6 +46,7 @@ use serde_json::{json, Map, Value};
 use tokio::sync::mpsc;
 
 use crate::douyin::{DouyinSessionSnapshot, DouyinSessionStatus};
+use crate::session_store;
 
 static RE_PAGE_NUM: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"第\s*(\d+)\s*页").expect("page progress regex must compile"));
@@ -69,6 +71,22 @@ pub trait DouyinSessionController: Send + Sync {
     fn open_session<'a>(&'a self) -> BoxFuture<'a, Result<DouyinSessionSnapshot, String>>;
     fn check_status<'a>(&'a self) -> BoxFuture<'a, DouyinSessionSnapshot>;
     fn close_session<'a>(&'a self) -> BoxFuture<'a, Result<(), String>>;
+
+    fn restore_session_silently<'a>(&'a self) -> BoxFuture<'a, Option<DouyinSessionSnapshot>> {
+        Box::pin(async { None })
+    }
+
+    fn logout_session<'a>(&'a self) -> BoxFuture<'a, Result<DouyinSessionSnapshot, String>> {
+        Box::pin(async move {
+            self.close_session().await?;
+            Ok(DouyinSessionSnapshot {
+                status: DouyinSessionStatus::Closed,
+                logged_in: false,
+                window_open: false,
+                message: "已退出抖音登录".to_string(),
+            })
+        })
+    }
 }
 
 /// Result of a dynamic crawl (either full list or [`CrawlError`] carrying partial records).
@@ -375,8 +393,11 @@ struct DesktopBackendInner {
     qr_poll_interval: Duration,
     assets_root: PathBuf,
     ui_config_path: Option<PathBuf>,
+    bilibili_session_path: Option<PathBuf>,
     ready_emitted: AtomicBool,
     logged_in: AtomicBool,
+    login_epoch: AtomicU64,
+    session_restore_started: AtomicBool,
     next_task_seq: AtomicU64,
     next_analysis_gen: AtomicU64,
     state: Mutex<BackendMutableState>,
@@ -444,6 +465,7 @@ pub struct DesktopBackendBuilder {
     qr_poll_interval: Duration,
     assets_root: Option<PathBuf>,
     ui_config_path: Option<PathBuf>,
+    bilibili_session_path: Option<PathBuf>,
     emit_ready_on_first_request: bool,
 }
 
@@ -463,6 +485,7 @@ impl DesktopBackendBuilder {
             qr_poll_interval: DEFAULT_QR_POLL_INTERVAL,
             assets_root: None,
             ui_config_path: None,
+            bilibili_session_path: None,
             emit_ready_on_first_request: true,
         }
     }
@@ -524,6 +547,11 @@ impl DesktopBackendBuilder {
 
     pub fn ui_config_path(mut self, path: PathBuf) -> Self {
         self.ui_config_path = Some(path);
+        self
+    }
+
+    pub fn bilibili_session_path(mut self, path: PathBuf) -> Self {
+        self.bilibili_session_path = Some(path);
         self
     }
 
@@ -590,8 +618,11 @@ impl DesktopBackendBuilder {
             qr_poll_interval: self.qr_poll_interval,
             assets_root,
             ui_config_path,
+            bilibili_session_path: self.bilibili_session_path,
             ready_emitted: AtomicBool::new(!self.emit_ready_on_first_request),
             logged_in: AtomicBool::new(false),
+            login_epoch: AtomicU64::new(1),
+            session_restore_started: AtomicBool::new(false),
             next_task_seq: AtomicU64::new(1),
             next_analysis_gen: AtomicU64::new(1),
             state: Mutex::new(BackendMutableState::new()),
@@ -779,9 +810,11 @@ impl DesktopBackendInner {
 
         let result: Result<(), String> = match method {
             "session.status" => self.handle_session_status(request_id.clone()),
+            "session.logout" => self.handle_session_logout(request_id.clone()),
             "douyin.session.open" => self.handle_douyin_session_open(request_id.clone()),
             "douyin.session.status" => self.handle_douyin_session_status(request_id.clone()),
             "douyin.session.close" => self.handle_douyin_session_close(request_id.clone()),
+            "douyin.session.logout" => self.handle_douyin_session_logout(request_id.clone()),
             "comments.start" => self.handle_comments_start(&request_id, params),
             "dynamics.start" => self.handle_dynamics_start(&request_id, params),
             "task.stop" => {
@@ -857,10 +890,12 @@ impl DesktopBackendInner {
                     "douyin_session_status": DouyinSessionStatus::Closed,
                 }),
             );
+            self.maybe_start_background_session_restore();
             return Ok(());
         };
         let ctrl = Arc::clone(ctrl);
         let sink = Arc::clone(&self.sink);
+        let this = Arc::clone(self);
         self.runtime.spawn(async move {
             let snap = ctrl.check_status().await;
             emit_response(
@@ -868,14 +903,129 @@ impl DesktopBackendInner {
                 &request_id,
                 true,
                 json!({
-                    "logged_in": logged_in,
+                    "logged_in": this.logged_in.load(Ordering::SeqCst),
                     "task_running": task_running,
                     "douyin_logged_in": snap.logged_in,
                     "douyin_session_status": snap.status,
                 }),
             );
+            this.maybe_start_background_session_restore();
         });
         Ok(())
+    }
+
+    fn handle_session_logout(self: &Arc<Self>, request_id: Value) -> Result<(), String> {
+        self.cancel_qr_poll();
+        self.login_epoch.fetch_add(1, Ordering::SeqCst);
+        self.api.set_cookie("");
+        self.logged_in.store(false, Ordering::SeqCst);
+        if let Some(ref path) = self.bilibili_session_path {
+            if let Err(err) = session_store::clear_bilibili_cookie(path) {
+                log::warn!("清除本地 B 站会话文件失败: {err}");
+            }
+        }
+        emit_response(
+            self.sink.as_ref(),
+            &request_id,
+            true,
+            json!({
+                "logged_in": false,
+                "message": "已退出 B 站登录",
+            }),
+        );
+        emit_event(
+            self.sink.as_ref(),
+            json!({
+                "event": "log",
+                "message": "已退出 B 站登录并清除本地登录态",
+            }),
+        );
+        Ok(())
+    }
+
+    fn maybe_start_background_session_restore(self: &Arc<Self>) {
+        if self
+            .session_restore_started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        if let Some(path) = self.bilibili_session_path.clone() {
+            if !self.logged_in.load(Ordering::SeqCst) && path.is_file() {
+                let this = Arc::clone(self);
+                self.runtime.spawn(async move {
+                    let epoch = this.login_epoch.load(Ordering::SeqCst);
+                    let load_path = path.clone();
+                    let load_res = tokio::task::spawn_blocking(move || {
+                        session_store::load_bilibili_cookie(&load_path)
+                    })
+                    .await;
+                    let cookie = match load_res {
+                        Ok(Ok(Some(c))) => c,
+                        Ok(Ok(None)) => return,
+                        Ok(Err(_)) => {
+                            let _ = session_store::clear_bilibili_cookie(&path);
+                            emit_event(
+                                this.sink.as_ref(),
+                                json!({
+                                    "event": "log",
+                                    "message": "本地 B 站会话文件已损坏，已自动清理",
+                                }),
+                            );
+                            return;
+                        }
+                        Err(_) => return,
+                    };
+
+                    let check = this.api.verify_cookie(&cookie).await;
+                    if this.login_epoch.load(Ordering::SeqCst) != epoch {
+                        return;
+                    }
+                    match check {
+                        BilibiliLoginCheck::Valid => {
+                            this.api.set_cookie(&cookie);
+                            this.logged_in.store(true, Ordering::SeqCst);
+                            emit_event(
+                                this.sink.as_ref(),
+                                json!({
+                                    "event": "login.success",
+                                    "restored": true,
+                                }),
+                            );
+                        }
+                        BilibiliLoginCheck::Invalid => {
+                            let _ = session_store::clear_bilibili_cookie(&path);
+                            emit_event(
+                                this.sink.as_ref(),
+                                json!({
+                                    "event": "log",
+                                    "message": "本地 B 站登录态已过期，请重新扫码登录",
+                                }),
+                            );
+                        }
+                        BilibiliLoginCheck::Indeterminate(reason) => {
+                            emit_event(
+                                this.sink.as_ref(),
+                                json!({
+                                    "event": "log",
+                                    "message": scrub(&format!(
+                                        "暂未能校验本地 B 站登录态（{reason}），已保留本地会话"
+                                    )),
+                                }),
+                            );
+                        }
+                    }
+                });
+            }
+        }
+
+        if let Some(ctrl) = self.douyin_session.clone() {
+            self.runtime.spawn(async move {
+                let _ = ctrl.restore_session_silently().await;
+            });
+        }
     }
 
     fn handle_douyin_session_open(self: &Arc<Self>, request_id: Value) -> Result<(), String> {
@@ -974,6 +1124,59 @@ impl DesktopBackendInner {
                         &request_id,
                         true,
                         douyin_snapshot_response(&snap),
+                    );
+                }
+                Err(err) => {
+                    let safe = scrub(&err);
+                    emit_response(
+                        sink.as_ref(),
+                        &request_id,
+                        false,
+                        json!({ "error": safe }),
+                    );
+                    emit_event(
+                        sink.as_ref(),
+                        json!({ "event": "error", "message": safe }),
+                    );
+                }
+            }
+        });
+        Ok(())
+    }
+
+    fn handle_douyin_session_logout(self: &Arc<Self>, request_id: Value) -> Result<(), String> {
+        let Some(ref ctrl) = self.douyin_session else {
+            let snap = DouyinSessionSnapshot {
+                status: DouyinSessionStatus::Closed,
+                logged_in: false,
+                window_open: false,
+                message: "已退出抖音登录".to_string(),
+            };
+            emit_response(
+                self.sink.as_ref(),
+                &request_id,
+                true,
+                douyin_snapshot_response(&snap),
+            );
+            return Ok(());
+        };
+        let ctrl = Arc::clone(ctrl);
+        let sink = Arc::clone(&self.sink);
+        self.runtime.spawn(async move {
+            match ctrl.logout_session().await {
+                Ok(snap) => {
+                    emit_response(
+                        sink.as_ref(),
+                        &request_id,
+                        true,
+                        douyin_snapshot_response(&snap),
+                    );
+                    emit_event(
+                        sink.as_ref(),
+                        json!({
+                            "event": "log",
+                            "message": "已退出抖音登录并清除本地会话",
+                        }),
                     );
                 }
                 Err(err) => {
@@ -1621,7 +1824,13 @@ impl DesktopBackendInner {
                         // keeping `AgentService::cookie()` empty (preventing CLI-only
                         // `BILIBILI_COOKIE` warnings on desktop runs with unlocated comments).
                         self.api.set_cookie(&cookie_str);
+                        if let Some(ref path) = self.bilibili_session_path {
+                            if let Err(err) = session_store::save_bilibili_cookie(path, &cookie_str) {
+                                log::warn!("持久化 B 站会话失败: {err}");
+                            }
+                        }
                     }
+                    self.login_epoch.fetch_add(1, Ordering::SeqCst);
                     self.logged_in.store(true, Ordering::SeqCst);
                     emit_event(
                         self.sink.as_ref(),

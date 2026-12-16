@@ -278,6 +278,52 @@ button {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
 }
+.comment-login-group {
+  display: flex;
+  align-items: stretch;
+  gap: 6px;
+  min-width: 0;
+}
+.comment-login-group > .comment-login-button,
+.comment-login-group > .comment-login-status {
+  flex: 1;
+  min-width: 0;
+}
+.comment-logout-button {
+  width: 42px;
+  min-height: 42px;
+  flex-shrink: 0;
+  border-radius: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--glass-control-soft);
+  border: 1px solid var(--line);
+  color: var(--muted);
+  outline: 1px dashed transparent;
+  outline-offset: 0;
+  transition:
+    transform 160ms ease,
+    background 160ms ease,
+    border-color 160ms ease,
+    color 160ms ease,
+    box-shadow 160ms ease,
+    outline-color 160ms ease,
+    outline-offset 160ms ease,
+    opacity 160ms ease;
+}
+.comment-logout-button:not(:disabled):hover {
+  transform: translateY(-2px);
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  outline-color: color-mix(in srgb, var(--danger) 42%, transparent);
+  outline-offset: 3px;
+}
+.comment-logout-button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
 .comment-login-button,
 .comment-login-status {
   width: 100%;

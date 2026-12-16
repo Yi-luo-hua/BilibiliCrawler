@@ -7,6 +7,7 @@ use bilibilicrawler_desktop::backend::{
 };
 use bilibilicrawler_desktop::douyin::transport_adapter::DouyinWebviewTransport;
 use bilibilicrawler_desktop::douyin::DouyinSessionCoordinator;
+use bilibilicrawler_desktop::session_store::hide_file;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
@@ -71,9 +72,13 @@ impl BackendState {
             DouyinWebviewTransport::new(Arc::clone(&douyin)),
         ));
         let douyin_session: Arc<dyn DouyinSessionController> = Arc::clone(&douyin) as _;
-        let backend = DesktopBackend::builder(sink, runtime.handle().clone())
+        let mut builder = DesktopBackend::builder(sink, runtime.handle().clone())
             .douyin_backend(douyin_backend)
-            .douyin_session(douyin_session)
+            .douyin_session(douyin_session);
+        if let Ok(session_path) = bilibili_session_path() {
+            builder = builder.bilibili_session_path(session_path);
+        }
+        let backend = builder
             .build()
             .map_err(|err| format!("初始化原生 Rust 后端引擎失败: {}", err.message));
 
@@ -480,28 +485,6 @@ fn write_llm_api_key(window: tauri::WebviewWindow, api_key: String) -> Result<()
     Ok(())
 }
 
-#[cfg(windows)]
-fn hide_file(path: &Path) -> std::io::Result<()> {
-    use std::os::windows::{ffi::OsStrExt, fs::MetadataExt};
-    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
-
-    let attributes = fs::metadata(path)?.file_attributes();
-    if attributes & FILE_ATTRIBUTE_HIDDEN != 0 {
-        return Ok(());
-    }
-    let wide_path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // Preserve the other file attributes without creating a console subprocess.
-    if unsafe { SetFileAttributesW(wide_path.as_ptr(), attributes | FILE_ATTRIBUTE_HIDDEN) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(not(windows))]
-fn hide_file(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
 fn background_version(path: &Path) -> Result<u64, String> {
     let metadata = fs::metadata(path).map_err(|err| err.to_string())?;
     let modified = metadata.modified().map_err(|err| err.to_string())?;
@@ -577,6 +560,33 @@ fn douyin_webview_profile_dir() -> Result<PathBuf, String> {
     )
 }
 
+fn bilibili_session_path_from(
+    is_debug: bool,
+    local_app_data: Option<&Path>,
+    user_data: Result<PathBuf, String>,
+) -> Result<PathBuf, String> {
+    if !is_debug {
+        if let Some(base) = local_app_data.filter(|path| !path.as_os_str().is_empty()) {
+            return Ok(base
+                .join("com.local.bilibilicrawler")
+                .join("session")
+                .join("bilibili.bin"));
+        }
+    }
+    Ok(user_data?.join("session").join("bilibili.bin"))
+}
+
+fn bilibili_session_path() -> Result<PathBuf, String> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    bilibili_session_path_from(
+        cfg!(debug_assertions),
+        local_app_data.as_deref(),
+        user_data_dir(),
+    )
+}
+
 fn main() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
@@ -609,7 +619,7 @@ fn main() {
             write_llm_api_key
         ])
         .on_window_event(|window, event| match event {
-            tauri::WindowEvent::CloseRequested { .. } => match window.label() {
+            tauri::WindowEvent::CloseRequested { api, .. } => match window.label() {
                 "main" => {
                     if let Some(coordinator) = window.try_state::<Arc<DouyinSessionCoordinator>>() {
                         coordinator.shutdown();
@@ -620,7 +630,14 @@ fn main() {
                 }
                 "douyin-session" => {
                     if let Some(coordinator) = window.try_state::<Arc<DouyinSessionCoordinator>>() {
-                        coordinator.handle_window_closed();
+                        if coordinator.should_hide_on_close() {
+                            api.prevent_close();
+                            if let Some(webview) = window.app_handle().get_webview_window("douyin-session") {
+                                coordinator.handle_window_hidden(&webview);
+                            }
+                        } else {
+                            coordinator.handle_window_closed();
+                        }
                     }
                 }
                 _ => {}
@@ -829,6 +846,18 @@ mod tests {
         assert_eq!(
             release_fallback,
             user_data.join("webview2").join("douyin").join("default")
+        );
+
+        assert_eq!(
+            bilibili_session_path_from(true, Some(&local_app_data), Ok(user_data.clone())).unwrap(),
+            user_data.join("session").join("bilibili.bin")
+        );
+        assert_eq!(
+            bilibili_session_path_from(false, Some(&local_app_data), Ok(user_data)).unwrap(),
+            local_app_data
+                .join("com.local.bilibilicrawler")
+                .join("session")
+                .join("bilibili.bin")
         );
     }
 }

@@ -716,6 +716,70 @@ impl BilibiliApi {
         }
         (status_code, None)
     }
+
+    /// Check whether a candidate `Cookie` header is still logged in via `/x/web-interface/nav`
+    /// without mutating this client's in-memory cookie state.
+    pub async fn verify_cookie(&self, cookie: &str) -> BilibiliLoginCheck {
+        let trimmed = cookie.trim();
+        if trimmed.is_empty() {
+            return BilibiliLoginCheck::Invalid;
+        }
+        register_cookie_secrets(trimmed);
+        let Ok(header_val) = HeaderValue::from_str(trimmed) else {
+            return BilibiliLoginCheck::Invalid;
+        };
+
+        let response = match self
+            .inner
+            .client
+            .get(&self.inner.config.endpoints.nav_api_url)
+            .header(COOKIE, header_val)
+            .timeout(Duration::from_secs(5))
+            .send()
+            .await
+        {
+            Ok(resp) => resp,
+            Err(err) => {
+                return BilibiliLoginCheck::Indeterminate(format!("网络异常: {err}"));
+            }
+        };
+
+        if !response.status().is_success() {
+            return BilibiliLoginCheck::Indeterminate(format!(
+                "HTTP {}",
+                response.status().as_u16()
+            ));
+        }
+
+        let data: Value = match response.json().await {
+            Ok(v) => v,
+            Err(_) => {
+                return BilibiliLoginCheck::Indeterminate("响应解析失败".to_string());
+            }
+        };
+
+        let code = data.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        let is_login = data
+            .get("data")
+            .and_then(|d| d.get("isLogin"))
+            .and_then(Value::as_bool);
+
+        if code == 0 && is_login == Some(true) {
+            BilibiliLoginCheck::Valid
+        } else if code == -101 || is_login == Some(false) {
+            BilibiliLoginCheck::Invalid
+        } else {
+            BilibiliLoginCheck::Indeterminate(format!("code={code}"))
+        }
+    }
+}
+
+/// Result of checking a saved Bilibili cookie against `/x/web-interface/nav`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BilibiliLoginCheck {
+    Valid,
+    Invalid,
+    Indeterminate(String),
 }
 
 /// Extract login cookies from HTTP `Set-Cookie` headers and JSON `cookie_info` / `token_info`.

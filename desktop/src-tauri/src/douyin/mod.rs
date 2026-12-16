@@ -14,14 +14,15 @@ use bilibili_crawler_core::CancelToken;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tauri::webview::PageLoadEvent;
-use tauri::{AppHandle, Manager, Url};
+use tauri::{AppHandle, Manager, Url, WebviewWindow};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 
 use crate::backend::EventSink;
 use bridge::DomStatusProbe;
 use window::{
-    has_douyin_auth_cookie, is_login_url, is_same_origin_api_ready_url, is_verification_url,
-    DOUYIN_WINDOW_LABEL,
+    clear_profile_logged_out, has_douyin_auth_cookie, has_persisted_profile, is_login_url,
+    is_same_origin_api_ready_url, is_verification_url, mark_profile_logged_out,
+    sync_window_media_mute, DOUYIN_WINDOW_LABEL,
 };
 
 const INITIAL_LOAD_WAIT_TIMEOUT: Duration = Duration::from_secs(12);
@@ -119,6 +120,8 @@ pub(crate) struct SessionInner {
     generation: AtomicU64,
     next_req_id: AtomicU64,
     watcher_active: AtomicBool,
+    window_visible: AtomicBool,
+    allow_close: AtomicBool,
     notify: Notify,
     open_mutex: AsyncMutex<()>,
 }
@@ -130,9 +133,33 @@ impl SessionInner {
             generation: AtomicU64::new(1),
             next_req_id: AtomicU64::new(1),
             watcher_active: AtomicBool::new(false),
+            window_visible: AtomicBool::new(false),
+            allow_close: AtomicBool::new(false),
             notify: Notify::new(),
             open_mutex: AsyncMutex::new(()),
         }
+    }
+
+    pub(crate) fn is_window_visible(&self) -> bool {
+        self.window_visible.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn set_window_visible(&self, visible: bool) {
+        self.window_visible.store(visible, Ordering::SeqCst);
+    }
+
+    pub(crate) fn set_allow_close(&self, allow: bool) {
+        self.allow_close.store(allow, Ordering::SeqCst);
+    }
+
+    pub(crate) fn to_ui_snapshot(&self, mut snap: DouyinSessionSnapshot) -> DouyinSessionSnapshot {
+        snap.window_open = snap.window_open && self.is_window_visible();
+        snap
+    }
+
+    pub(crate) fn set_message(&self, msg: &str) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.message = msg.to_string();
     }
 
     pub(crate) fn generation(&self) -> u64 {
@@ -379,34 +406,134 @@ impl DouyinSessionCoordinator {
     /// Create or focus the `"douyin-session"` window off the UI thread and wait for initial status check.
     pub async fn open_session(&self) -> Result<DouyinSessionSnapshot, String> {
         let _guard = self.inner.open_mutex.lock().await;
+        self.open_session_locked(true, false).await
+    }
 
+    /// Attempt to silently restore a previously logged-in Douyin WebView2 profile in a hidden window.
+    ///
+    /// Returns `Some(snapshot)` with `window_open = false` only when persisted cookies are immediately
+    /// verified as logged in; returns `None` cleanly without leaving a window open otherwise.
+    pub async fn restore_session_silently(&self) -> Option<DouyinSessionSnapshot> {
+        if self.inner.is_shut_down() || !has_persisted_profile(&self.profile_dir) {
+            return None;
+        }
+        let _guard = self.inner.open_mutex.lock().await;
+        self.restore_session_silently_locked().await
+    }
+
+    /// Ensure an active authenticated Douyin session is available for crawling, restoring silently when
+    /// persisted cookies are valid and falling back to opening the visible window only if login or verification is required.
+    pub async fn ensure_session_for_crawl(&self) -> Result<DouyinSessionSnapshot, String> {
+        let _guard = self.inner.open_mutex.lock().await;
+        if self.inner.is_shut_down() {
+            return Err("应用正在关闭，无法打开抖音会话".to_string());
+        }
+
+        if self.app.get_webview_window(DOUYIN_WINDOW_LABEL).is_some() {
+            let snap = self.check_status_internal(true).await;
+            if snap.status == DouyinSessionStatus::Ready && snap.logged_in {
+                return Ok(snap);
+            }
+            return self.open_session_locked(true, false).await;
+        }
+
+        if has_persisted_profile(&self.profile_dir) {
+            if let Some(restored) = self.restore_session_silently_locked().await {
+                if restored.status == DouyinSessionStatus::Ready && restored.logged_in {
+                    return Ok(restored);
+                }
+            }
+        }
+
+        self.open_session_locked(true, false).await
+    }
+
+    async fn restore_session_silently_locked(&self) -> Option<DouyinSessionSnapshot> {
+        if self.inner.is_shut_down() || !has_persisted_profile(&self.profile_dir) {
+            return None;
+        }
+
+        if self.app.get_webview_window(DOUYIN_WINDOW_LABEL).is_some() {
+            let snap = self.check_status_internal(false).await;
+            if snap.status == DouyinSessionStatus::Ready && snap.logged_in {
+                return Some(snap);
+            }
+            return None;
+        }
+
+        if self.open_session_locked(false, true).await.is_err() {
+            return None;
+        }
+        let snap = self.check_status_internal(false).await;
+        if snap.status == DouyinSessionStatus::Ready && snap.logged_in {
+            if let Some(win) = self.app.get_webview_window(DOUYIN_WINDOW_LABEL) {
+                sync_window_media_mute(&win, true);
+            }
+            let mut ui_snap = snap.clone();
+            ui_snap.window_open = false;
+            ui_snap.message = "已自动恢复抖音登录态".to_string();
+            self.inner.set_message(&ui_snap.message);
+            self.emit_session_event(&ui_snap);
+            return Some(ui_snap);
+        }
+
+        self.inner.set_allow_close(true);
+        let _ = self.inner.mark_window_closed("抖音登录窗口未打开");
+        self.inner.set_window_visible(false);
+        mark_profile_logged_out(&self.profile_dir);
+        if let Some(win) = self.app.get_webview_window(DOUYIN_WINDOW_LABEL) {
+            let _ = win.close();
+        }
+        self.inner.set_allow_close(false);
+        None
+    }
+
+    async fn open_session_locked(
+        &self,
+        visible: bool,
+        silent: bool,
+    ) -> Result<DouyinSessionSnapshot, String> {
         if self.inner.is_shut_down() {
             return Err("应用正在关闭，无法打开抖音登录窗口".to_string());
         }
 
-        if let Some(win) = self.app.get_webview_window(DOUYIN_WINDOW_LABEL) {
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = win.unminimize();
-                let _ = win.show();
-                let _ = win.set_focus();
-            })
-            .await;
+        if visible {
+            clear_profile_logged_out(&self.profile_dir);
+        }
 
-            let snapshot = self.check_status().await;
+        if let Some(win) = self.app.get_webview_window(DOUYIN_WINDOW_LABEL) {
+            if visible {
+                self.inner.set_window_visible(true);
+                let _ = tokio::task::spawn_blocking(move || {
+                    sync_window_media_mute(&win, false);
+                    let _ = win.unminimize();
+                    let _ = win.show();
+                    let _ = win.set_focus();
+                })
+                .await;
+            }
+
+            let snapshot = self.check_status_internal(!silent).await;
+            if visible {
+                self.emit_session_event(&snapshot);
+            }
             self.maybe_spawn_watcher(&snapshot);
             return Ok(snapshot);
         }
 
+        self.inner.set_allow_close(false);
+        self.inner.set_window_visible(visible);
         let (changed, opening_snapshot) = self.inner.mark_window_opening();
-        if changed {
-            self.emit_session_event(&opening_snapshot);
+        let ui_opening = self.inner.to_ui_snapshot(opening_snapshot);
+        if changed && !silent {
+            self.emit_session_event(&ui_opening);
         }
 
         let app = self.app.clone();
         let profile_dir = self.profile_dir.clone();
         let inner_for_load = Arc::clone(&self.inner);
         let create_result = tokio::task::spawn_blocking(move || {
-            window::create_douyin_window(&app, &profile_dir, move |url, event| {
+            window::create_douyin_window(&app, &profile_dir, visible, move |url, event| {
                 inner_for_load.on_page_load(url, event);
             })
         })
@@ -414,42 +541,86 @@ impl DouyinSessionCoordinator {
         .map_err(|err| format!("创建抖音窗口任务失败: {err}"))?;
 
         if let Err(err) = create_result {
+            self.inner.set_window_visible(false);
             let (err_changed, err_snapshot) = self.inner.mark_window_error(err.clone());
-            if err_changed {
-                self.emit_session_event(&err_snapshot);
+            if err_changed && !silent {
+                self.emit_session_event(&self.inner.to_ui_snapshot(err_snapshot));
             }
             return Err(err);
         }
 
         self.wait_for_initial_load(INITIAL_LOAD_WAIT_TIMEOUT).await;
+        if !visible {
+            if let Some(win) = self.app.get_webview_window(DOUYIN_WINDOW_LABEL) {
+                sync_window_media_mute(&win, true);
+            }
+        }
 
-        let snapshot = self.check_status().await;
-        self.maybe_spawn_watcher(&snapshot);
+        let snapshot = self.check_status_internal(!silent).await;
+        if !silent {
+            self.maybe_spawn_watcher(&snapshot);
+        }
         Ok(snapshot)
     }
 
     /// Programmatically close the `"douyin-session"` window and reset coordinator state.
     pub async fn close_session(&self) -> Result<(), String> {
+        self.inner.set_allow_close(true);
+        self.inner.set_window_visible(false);
+        self.handle_window_closed();
         if let Some(win) = self.app.get_webview_window(DOUYIN_WINDOW_LABEL) {
             win.close()
                 .map_err(|err| format!("关闭抖音登录窗口失败: {err}"))?;
         }
-        self.handle_window_closed();
+        self.inner.set_allow_close(false);
         Ok(())
+    }
+
+    /// Log out from Douyin: clear isolated WebView2 browsing data, mark profile logged out,
+    /// close the window, and reset coordinator state.
+    pub async fn logout_session(&self) -> Result<DouyinSessionSnapshot, String> {
+        let _guard = self.inner.open_mutex.lock().await;
+        self.inner.set_allow_close(true);
+        self.inner.set_window_visible(false);
+        mark_profile_logged_out(&self.profile_dir);
+        let (was_open, closed_snap) = self.inner.mark_window_closed("已退出抖音登录");
+
+        if let Some(win) = self.app.get_webview_window(DOUYIN_WINDOW_LABEL) {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = win.clear_all_browsing_data();
+                let _ = win.close();
+            })
+            .await;
+        }
+
+        let _ = std::fs::remove_dir_all(self.profile_dir.join("EBWebView"));
+        self.inner.set_allow_close(false);
+
+        let ui_snap = self.inner.to_ui_snapshot(closed_snap);
+        if was_open || ui_snap.message == "已退出抖音登录" {
+            self.emit_session_event(&ui_snap);
+        }
+        Ok(ui_snap)
     }
 
     /// Inspect live window state, cookies, and DOM probe to refresh and return the session snapshot.
     pub async fn check_status(&self) -> DouyinSessionSnapshot {
+        self.check_status_internal(true).await
+    }
+
+    async fn check_status_internal(&self, emit_on_change: bool) -> DouyinSessionSnapshot {
         if self.inner.is_shut_down() {
-            return self.inner.snapshot();
+            return self.inner.to_ui_snapshot(self.inner.snapshot());
         }
 
         let Some(win) = self.app.get_webview_window(DOUYIN_WINDOW_LABEL) else {
+            self.inner.set_window_visible(false);
             let (changed, closed_snap) = self.inner.mark_window_closed("抖音登录窗口未打开");
-            if changed {
-                self.emit_session_event(&closed_snap);
+            let ui_snap = self.inner.to_ui_snapshot(closed_snap);
+            if changed && emit_on_change {
+                self.emit_session_event(&ui_snap);
             }
-            return closed_snap;
+            return ui_snap;
         };
 
         let last_url = self.inner.last_url();
@@ -478,29 +649,50 @@ impl DouyinSessionCoordinator {
         let (changed, applied) = self
             .inner
             .apply_evaluated_snapshot(evaluated, effective_url);
-        if changed {
-            self.emit_session_event(&applied);
+        let ui_applied = self.inner.to_ui_snapshot(applied);
+        if changed && emit_on_change {
+            self.emit_session_event(&ui_applied);
         }
-        applied
+        ui_applied
+    }
+
+    /// Return `true` when closing `"douyin-session"` via the OS X button should hide & mute it
+    /// in the background instead of tearing down an active authenticated WebView2 session.
+    pub fn should_hide_on_close(&self) -> bool {
+        !self.inner.is_shut_down()
+            && !self.inner.allow_close.load(Ordering::SeqCst)
+            && self.inner.snapshot().logged_in
+    }
+
+    /// Hide and mute `"douyin-session"` when the user closes the window while logged in.
+    pub fn handle_window_hidden(&self, win: &WebviewWindow) {
+        self.inner.set_window_visible(false);
+        sync_window_media_mute(win, true);
+        let _ = win.hide();
+        let ui_snap = self.inner.to_ui_snapshot(self.inner.snapshot());
+        self.emit_session_event(&ui_snap);
     }
 
     /// Update coordinator state when `"douyin-session"` is closed by the user or OS.
     pub fn handle_window_closed(&self) {
+        self.inner.set_window_visible(false);
         let (was_open, snapshot) = self.inner.mark_window_closed("抖音登录窗口已关闭");
         if was_open {
-            self.emit_session_event(&snapshot);
+            self.emit_session_event(&self.inner.to_ui_snapshot(snapshot));
         }
     }
 
     /// Shut down the coordinator on application exit, closing `"douyin-session"` if still open.
     pub fn shutdown(&self) {
+        self.inner.set_allow_close(true);
+        self.inner.set_window_visible(false);
         let (already_shut_down, was_open, snapshot) = self.inner.mark_shut_down();
         if !already_shut_down {
             if let Some(win) = self.app.get_webview_window(DOUYIN_WINDOW_LABEL) {
                 let _ = win.close();
             }
             if was_open {
-                self.emit_session_event(&snapshot);
+                self.emit_session_event(&self.inner.to_ui_snapshot(snapshot));
             }
         }
     }
@@ -781,6 +973,24 @@ mod tests {
         assert_eq!(ready.status, DouyinSessionStatus::Ready);
         assert!(ready.logged_in);
         assert!(ready.window_open);
+    }
+
+    #[test]
+    fn persisted_profile_marker_tracks_cookies_and_logged_out_state() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let profile = dir.path();
+        assert!(!has_persisted_profile(profile));
+
+        let net_dir = profile.join("EBWebView").join("Default").join("Network");
+        std::fs::create_dir_all(&net_dir).unwrap();
+        std::fs::write(net_dir.join("Cookies"), b"sqlite-stub").unwrap();
+        assert!(has_persisted_profile(profile));
+
+        mark_profile_logged_out(profile);
+        assert!(!has_persisted_profile(profile));
+
+        clear_profile_logged_out(profile);
+        assert!(has_persisted_profile(profile));
     }
 
     #[test]
