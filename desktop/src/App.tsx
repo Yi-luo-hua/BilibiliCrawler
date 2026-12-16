@@ -830,11 +830,6 @@ export function App() {
             mode={mode}
             onModeChange={setMode}
             running={running}
-            loggedIn={loggedIn}
-            douyinLoggedIn={douyinLoggedIn}
-            douyinSessionStatus={douyinSessionStatus}
-            onQrLogin={openQrLogin}
-            onDouyinLogin={openDouyinSession}
           />
           {mode === "analysis" ? (
             <AnalysisWorkspace
@@ -871,8 +866,11 @@ export function App() {
               config={config}
               setConfig={setConfig}
               setBackgroundDataUrl={setBackgroundDataUrl}
+              loggedIn={loggedIn}
+              douyinLoggedIn={douyinLoggedIn}
               douyinSessionStatus={douyinSessionStatus}
               douyinSessionMessage={douyinSessionMessage}
+              onQrLogin={openQrLogin}
               onOpenDouyinSession={openDouyinSession}
               onLog={pushLog}
             />

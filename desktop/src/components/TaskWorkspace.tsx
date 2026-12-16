@@ -1,6 +1,6 @@
 import { CSSProperties, Dispatch, SetStateAction } from "react";
 import clsx from "clsx";
-import { AlertTriangle, ImagePlus, RotateCcw } from "lucide-react";
+import { AlertTriangle, Globe, ImagePlus, KeyRound, RotateCcw, ShieldCheck, UserRoundCheck } from "lucide-react";
 import { toast } from "sonner";
 import { detectCommentPlatform, platformLabel, resolveEffectivePlatform } from "../lib/platform";
 import { chooseBackground, clearBackground, readBackgroundDataUrl, setBackgroundFromPath } from "../lib/tauri";
@@ -14,13 +14,33 @@ interface Props {
   config: UIConfig;
   setConfig: Dispatch<SetStateAction<UIConfig>>;
   setBackgroundDataUrl: Dispatch<SetStateAction<string>>;
+  loggedIn: boolean;
+  douyinLoggedIn: boolean;
   douyinSessionStatus: DouyinSessionStatus;
   douyinSessionMessage: string;
+  onQrLogin: () => void;
   onOpenDouyinSession: () => void;
   onLog: (message: string) => void;
 }
 
 const timeOptions = ["不限", "最近1小时", "最近3小时", "最近6小时", "最近12小时", "最近1天", "最近3天", "最近7天"];
+
+function douyinLoginButtonLabel(loggedIn: boolean, status: DouyinSessionStatus): string {
+  switch (status) {
+    case "awaiting_verification":
+      return "抖音等待验证";
+    case "opening":
+      return "抖音启动中...";
+    case "awaiting_login":
+      return "打开抖音窗口";
+    case "error":
+      return "抖音异常 · 重试";
+    case "ready":
+      return "抖音已登录";
+    case "closed":
+      return loggedIn ? "抖音已登录" : "抖音登录";
+  }
+}
 
 export function TaskWorkspace({
   mode,
@@ -29,8 +49,11 @@ export function TaskWorkspace({
   config,
   setConfig,
   setBackgroundDataUrl,
+  loggedIn,
+  douyinLoggedIn,
   douyinSessionStatus,
   douyinSessionMessage,
+  onQrLogin,
   onOpenDouyinSession,
   onLog
 }: Props) {
@@ -184,10 +207,45 @@ export function TaskWorkspace({
 
   return (
     <section className="workspace">
-      <PanelTitle
-        title="评论爬取"
-        subtitle="支持 B 站 BV/AV/动态/专栏，以及抖音视频链接、v.douyin.com 短链或分享文案"
-      />
+      <div className="comment-login-bar">
+        {!loggedIn ? (
+          <button type="button" className="login-button comment-login-button" onClick={onQrLogin}>
+            <KeyRound size={17} />
+            <span>B 站扫码登录</span>
+          </button>
+        ) : (
+          <div className="comment-login-status ready" role="status">
+            <UserRoundCheck size={17} />
+            <span>B 站已登录</span>
+          </div>
+        )}
+        <button
+          type="button"
+          className={clsx(
+            "douyin-session-button comment-login-button",
+            douyinSessionStatus === "awaiting_verification" && "warning",
+            douyinSessionStatus === "error" && "error",
+            (douyinLoggedIn || douyinSessionStatus === "ready") &&
+              douyinSessionStatus !== "awaiting_verification" &&
+              douyinSessionStatus !== "error" &&
+              "ready"
+          )}
+          disabled={douyinSessionStatus === "opening"}
+          title={
+            douyinLoggedIn || douyinSessionStatus === "ready"
+              ? "点击打开或聚焦抖音网页会话窗口"
+              : "打开抖音网页登录窗口"
+          }
+          onClick={onOpenDouyinSession}
+        >
+          {douyinLoggedIn || douyinSessionStatus === "ready" || douyinSessionStatus === "awaiting_verification" ? (
+            <ShieldCheck size={17} />
+          ) : (
+            <Globe size={17} />
+          )}
+          <span>{douyinLoginButtonLabel(douyinLoggedIn, douyinSessionStatus)}</span>
+        </button>
+      </div>
       {douyinSessionStatus === "awaiting_verification" ? (
         <div className="session-alert-banner" role="status">
           <AlertTriangle size={18} />
@@ -197,7 +255,7 @@ export function TaskWorkspace({
           </button>
         </div>
       ) : null}
-      <div className="form-grid">
+      <div className="form-grid comments-form-grid">
         <label className="field wide">
           <span>链接 / ID / 分享文案</span>
           <input

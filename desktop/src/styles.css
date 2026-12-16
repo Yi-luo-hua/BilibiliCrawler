@@ -216,16 +216,6 @@ button {
   flex-direction: column;
   gap: 18px;
 }
-.account-stack {
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-}
-.account-block {
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-}
 .version-panel {
   margin-top: auto;
   display: flex;
@@ -275,10 +265,6 @@ button {
 .github-star-button:active { background-color: #101010; }
 @media (max-height: 800px) {
   .side-nav { gap: 10px; padding: 12px; }
-  .account-stack { gap: 8px; }
-  .account-block { gap: 6px; }
-  .account-pill { height: 36px; }
-  .side-login-button { min-height: 36px; }
   .side-nav nav { gap: 4px; }
   .side-nav .nav-item { height: 40px; }
   .version-panel { padding-top: 10px; }
@@ -287,42 +273,43 @@ button {
   .github-star-button, .github-star-icon { transition: none; }
   .github-star-button:hover .github-star-icon { transform: none; }
 }
-.account-pill {
-  height: 40px;
+.comment-login-bar {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.comment-login-button,
+.comment-login-status {
+  width: 100%;
+  min-height: 42px;
   border-radius: 14px;
-  display: flex;
+  padding: 0 14px;
+  font-size: 14px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+.comment-login-button svg,
+.comment-login-status svg {
+  flex-shrink: 0;
+}
+.comment-login-status {
+  display: inline-flex;
   align-items: center;
-  gap: 9px;
-  padding: 0 12px;
+  justify-content: center;
+  gap: 8px;
+  border: 1px solid var(--line);
   background: var(--glass-control-soft);
   color: var(--muted);
-  font-size: 13px;
 }
-.account-pill.ready {
+.comment-login-status.ready,
+.douyin-session-button.ready {
   color: #10794a;
-  background: rgba(41, 191, 115, 0.12);
+  background: rgba(41, 191, 115, 0.14);
+  border-color: rgba(41, 191, 115, 0.36);
 }
-:root[data-theme="dark"] .account-pill.ready {
+:root[data-theme="dark"] .comment-login-status.ready,
+:root[data-theme="dark"] .douyin-session-button.ready {
   color: #5ce19e;
-}
-.account-pill.warning {
-  color: #b45309;
-  background: rgba(245, 165, 36, 0.16);
-}
-:root[data-theme="dark"] .account-pill.warning {
-  color: #fbbf24;
-}
-.account-pill.error {
-  color: var(--danger);
-  background: color-mix(in srgb, var(--danger) 14%, transparent);
-}
-.side-login-button {
-  width: 100%;
-  min-height: 40px;
-  border-radius: 14px;
-  padding-inline: 10px;
-  white-space: nowrap;
-  font-size: 13px;
 }
 .douyin-session-button {
   color: var(--text);
@@ -344,8 +331,10 @@ button {
 :root[data-theme="dark"] .douyin-session-button.warning {
   color: #fde68a;
 }
-.side-login-button svg {
-  flex-shrink: 0;
+.douyin-session-button.error {
+  color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  border-color: color-mix(in srgb, var(--danger) 38%, transparent);
 }
 .side-nav nav {
   display: flex;
@@ -410,6 +399,9 @@ button {
   grid-template-columns: minmax(0, 1fr) minmax(180px, 220px);
   gap: 18px;
   margin-top: 28px;
+}
+.comments-form-grid {
+  margin-top: 18px;
 }
 .settings-grid {
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1517,17 +1509,12 @@ button:disabled {
     padding: 10px;
   }
 
-  .account-pill {
-    padding: 0 9px;
-  }
-
   .nav-item {
     gap: 8px;
     padding: 0 9px;
   }
 
   .nav-item span,
-  .account-pill span,
   .version-panel button {
     font-size: 13px;
   }
@@ -1568,6 +1555,11 @@ button:disabled {
   }
   .analysis-result-screen .region-chart-panel {
     grid-column: 1 / -1;
+  }
+}
+@media (max-width: 720px) {
+  .comment-login-bar {
+    grid-template-columns: 1fr;
   }
 }
 @media (max-width: 760px) {
